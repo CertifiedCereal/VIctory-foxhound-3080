@@ -2933,8 +2933,16 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
-                    // No wave overlaps this one (see `ordered_section`).
-                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
+                    // No wave overlaps this one (see `ordered_section`): overlap
+                    // bit 31 clear, packer 0, wave id 1 in bits 16..25, collision
+                    // id 0 in bits 0..9. Wave id != collision id, so the title's
+                    // `wave_id + ~collision_id` is 0 rather than 0xffff_ffff and
+                    // its wrap-around wait test (`s_cmp_lt_u32 s5, s0`, with the
+                    // exiting wave id 0) exits at once even for a lane that falls
+                    // through `s_cbranch_vccnz` with EXEC clear (upstream VIctory
+                    // 7ac1f54d8, #2395: with 0 such a lane spun to the loop limit).
+                    // The host's rasterizer-ordered views order the accesses.
+                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(1 << 16)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
