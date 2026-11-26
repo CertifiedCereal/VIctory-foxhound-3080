@@ -736,6 +736,46 @@ pub fn emit(
                 }
             }
         }
+        // Every form above left the program at 64 lanes, which a host of 32-lane waves
+        // refuses outright. For the programs `VICTORY_WAVE_WIDE_LAST` names
+        // ([`wide_last_named`]), and for no other: the wave-wide form ([`widen`]) once, on
+        // the first of the forms there is, without a group cut. It is the form with group
+        // barriers inside branches and loops that lost the card (above), so it is asked for
+        // one program at a time. `VICTORY_WAVE_WIDE=0` turns it off with the rest.
+        let hash = SHADER_HASH.get();
+        if let Some(named) = wide_last_named(hash) {
+            let hash = hash.map_or_else(|| "(no hash given)".to_owned(), |h| format!("{h:016x}"));
+            if !named {
+                if why {
+                    eprintln!("WAVE64-LAST {hash} not tried: not named in VICTORY_WAVE_WIDE_LAST");
+                }
+            } else if std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "0") {
+                if why {
+                    eprintln!("WAVE64-LAST {hash} not tried: VICTORY_WAVE_WIDE=0");
+                }
+            } else {
+                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let bases: [(&str, Option<&ir::Program>); 4] = [
+                    ("without skips, scalars followed", deep.as_ref().map(|f| &f.0)),
+                    ("without skips", forms[1].1.as_ref().map(|f| &f.0)),
+                    ("without early-outs", forms[0].1.as_ref().map(|f| &f.0)),
+                    ("as it is", Some(p)),
+                ];
+                // (one form only: the first there is)
+                let (name, base) = bases.into_iter().find_map(|(name, base)| Some((name, base?))).unwrap_or(("as it is", p));
+                let again = widen(c, native, base, why, false, true);
+                if why {
+                    match &again {
+                        Ok((_, wave)) => eprintln!("WAVE64-LAST {hash} wave-wide branches ({name}): wave {wave:?}"),
+                        Err(e) => eprintln!("WAVE64-LAST {hash} wave-wide branches ({name}): {e}"),
+                    }
+                }
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -779,6 +819,66 @@ pub fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+}
+
+thread_local! {
+    /// See [`with_shader_hash`].
+    static SHADER_HASH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `translate` with the container it translates known by `hash`: the 16 hexadecimal
+/// digits a run's log names a shader by (the first 8 bytes of the BLAKE3 of the whole
+/// container; this crate does not hash, so its callers say). Anything else is no hash.
+/// Only `VICTORY_WAVE_WIDE_LAST` reads it ([`emit`]), to pick programs one at a time; a
+/// caller that does not say gets every translation as before, and `all` still counts.
+pub fn with_shader_hash<R>(hash: &str, translate: impl FnOnce() -> R) -> R {
+    let before = SHADER_HASH.replace(parse_hash(hash));
+    let result = translate();
+    SHADER_HASH.set(before);
+    result
+}
+
+/// A shader hash as the logs print it: 16 hexadecimal digits, either case.
+fn parse_hash(text: &str) -> Option<u64> {
+    if text.len() != 16 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(text, 16).ok()
+}
+
+/// `VICTORY_WAVE_WIDE_LAST=<hash>,<hash>...` or `all`: the programs that get the wave-wide
+/// form as a last resort ([`emit`]). `None` with the switch unset or empty (nothing is
+/// tried, and nothing said); otherwise whether the program of `hash` is one of them.
+fn wide_last_named(hash: Option<u64>) -> Option<bool> {
+    wide_last_in(&std::env::var("VICTORY_WAVE_WIDE_LAST").ok()?, hash)
+}
+
+/// [`wide_last_named`] for the switch's value. Names are separated by commas, blanks around
+/// them dropped; a name that is neither `all` nor 16 hexadecimal digits names nothing.
+fn wide_last_in(list: &str, hash: Option<u64>) -> Option<bool> {
+    let mut names = list.split(',').map(str::trim).filter(|n| !n.is_empty()).peekable();
+    names.peek()?;
+    Some(names.any(|n| n.eq_ignore_ascii_case("all") || hash.is_some() && parse_hash(n) == hash))
+}
+
+#[cfg(test)]
+mod wide_last_tests {
+    use super::{parse_hash, wide_last_in};
+
+    #[test]
+    fn names_programs_by_hash_or_all() {
+        let hash = parse_hash("369cbe906ea72764");
+        assert_eq!(hash, Some(0x369c_be90_6ea7_2764));
+        assert_eq!(parse_hash("369cbe906ea7276"), None);
+        assert_eq!(parse_hash("+69cbe906ea72764"), None);
+        assert_eq!(wide_last_in("", hash), None);
+        assert_eq!(wide_last_in(" , ", hash), None);
+        assert_eq!(wide_last_in("2cc4c197ee29e291", hash), Some(false));
+        assert_eq!(wide_last_in("2cc4c197ee29e291, 369CBE906EA72764", hash), Some(true));
+        assert_eq!(wide_last_in("369cbe90", hash), Some(false));
+        assert_eq!(wide_last_in("369cbe906ea72764", None), Some(false));
+        assert_eq!(wide_last_in("all", None), Some(true));
+    }
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
