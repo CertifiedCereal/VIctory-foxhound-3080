@@ -1103,3 +1103,95 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+// ---- a lane read inside a whole-wave section of a value from before it ----
+
+mod lane_read_in_a_section {
+    use super::*;
+
+    // Operands as the hardware numbers them (DexNom's wave64_tests): SGPR n is n, EXEC 126,
+    // an inline integer n 128 + n (-1: 193), VGPR n (as vsrc1) n.
+    const EXEC: u32 = 126;
+
+    const fn k(n: u32) -> u32 {
+        128 + n
+    }
+
+    const fn sop1(op: u32, sdst: u32, src0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | src0
+    }
+
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+
+    const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        op << 25 | vdst << 17 | vsrc1 << 9 | src0
+    }
+
+    /// `buffer_store_dword v<data>, v<addr>, s[8:11], 0 offen offset:<offset>`
+    const fn store(data: u32, addr: u32, offset: u32) -> [u32; 2] {
+        [0xE070_1000 | offset, 0x8002_0000 | data << 8 | addr]
+    }
+
+
+    /// One console wave of 64 threads: inside a whole-wave section, lane 3 of v1 = t + 1, set
+    /// before the section, read to s14 and stored by every thread to its dword (4 every thread).
+    /// The section's simulation knows v1 only as each lane's own value, not lane 3's: it may not
+    /// give s14 as each lane's v1. Each form that takes the program stores what the console does.
+    /// (DexNom 898fc6d99; this tree has no paired form, so the forms are 64-lane waves and the
+    /// one emit chooses for 32-lane waves.)
+    #[test]
+    fn a_lane_read_in_a_section_of_a_value_from_before_it_is_that_lane() {
+        let w = [
+            vop2(0x25, 1, k(1), 0), // v_add_nc_u32 v1, 1, v0
+            sop1(0x25, 12, k(65)),  // s_or_saveexec_b64 s[12:13], -1
+            0xD760_000E,
+            0x0001_0701,             // v_readlane_b32 s14, v1, 3
+            sop1(0x04, EXEC, 12),    // s_mov_b64 exec, s[12:13]
+            vop1(0x01, 3, 14),       // v_mov_b32 v3, s14
+            vop2(0x1A, 15, k(2), 0), // v_lshlrev_b32 v15, 2, v0
+            store(3, 15, 0)[0],
+            store(3, 15, 0)[1],
+        ];
+        let native = native(&w);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::emit::Container::parse(&bytes).expect("container");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let narrow = crate::emit::emit(&c, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let wide = lowered_on(&native, &p, &HashSet::new(), 64);
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (shader, form) in [(wide, "64-lane waves"), (narrow, "the form emit chooses")] {
+            let Ok(shader) = shader else {
+                eprintln!("{form}: not translated");
+                continue;
+            };
+            match run_lane_read_once(false, &shader, 64) {
+                Some(got) => assert!(got.iter().all(|&x| x == 4), "{form}: {got:?}, the console's 4 in every thread"),
+                None => eprintln!("no device that takes {form}; not run"),
+            }
+        }
+    }
+
+    /// `shader` on WARP or the hardware device: one group, zero root constants, a raw UAV of
+    /// `dwords` zeroed dwords, which come back; None (and a line) without a device that takes it.
+    fn run_lane_read_once(warp: bool, shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
+        let host = Host::new(warp).map_err(|e| eprintln!("device: {e}")).ok()?;
+        let (root, pso) = host.compute_pipeline(shader).map_err(|e| eprintln!("pipeline: {e}")).ok()?;
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let mut out = host
+            .dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(dwords)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            })
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        Some(out.swap_remove(0))
+    }
+}
