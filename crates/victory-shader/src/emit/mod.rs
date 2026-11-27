@@ -327,6 +327,80 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On a host that is not AMD RDNA (NVIDIA): which of [`rdna`]'s simpler forms
+/// are written anyway. `VICTORY_HOST_FLOAT`: a set of [`rdna`]'s bits (decimal
+/// or `0x` hex); none when it is unset. Their only difference from the
+/// spelled-out forms is the sign of a zero result ([`rdna::FRACT`] aside: a
+/// host's Frc may give 1.0 for a tiny negative, so `5` or `7` is the set to
+/// try, `15` only to measure). D3D lets min and max of two zeros give either
+/// (functional spec 3.1.3.2), and the console orders -0 below +0, so a title
+/// that divides by such a zero or tests its sign bit sees the other one.
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`],
+/// and `victory-gpu`'s list of switches).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), 0, rdna::ALL)
+    })
+}
+
+/// How the console's legacy products (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+/// `v_mad_legacy_f32`: 0 times anything is +0) are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyMul {
+    /// A product, two comparisons with 0 and a select, wherever no shortcut
+    /// of [`float_shortcuts`] applies.
+    Spelled,
+    /// `VICTORY_LEGACY_MUL=plain`: every one as a plain product, which is the
+    /// legacy product except for the sign of a zero and where one factor is 0
+    /// and the other an infinity or NaN (NaN, where the console gives +0).
+    /// Wrong for such titles' code (`pow(0, 0)` as `exp2(0 * log2(0))`): only
+    /// to measure what the comparisons cost on a card.
+    Plain,
+}
+
+/// `VICTORY_LEGACY_MUL`'s value.
+pub fn legacy_mul_mode() -> LegacyMul {
+    static MODE: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_legacy_mul(std::env::var("VICTORY_LEGACY_MUL").ok().as_deref()))
+}
+
+/// Pure, for testing.
+fn parse_legacy_mul(value: Option<&str>) -> LegacyMul {
+    match value.map(str::trim) {
+        Some("plain") => LegacyMul::Plain,
+        _ => LegacyMul::Spelled,
+    }
+}
+
+/// `VICTORY_FLOAT_SHORTCUTS=1`: forms of the console's float instructions that
+/// give the same bits as the spelled-out ones, sign of zero, infinities and
+/// NaN included, with fewer host operations, on every host:
+///
+/// - a legacy product of a value with itself is the product (`x * x` is +0
+///   for both zeros, and an infinity or NaN for one);
+/// - a legacy product with a constant 0 factor is +0;
+/// - the maximum or minimum of a value and a constant whose magnitude is not
+///   0 needs no code for two zeros.
+///
+/// Not here: a product with a finite constant other than 0 as `FMad(a, b,
+/// +0)`, whose addition would turn a -0 product into the console's +0. The
+/// RTX 3080's driver drops the addition (`FMad(0, -1, +0)` gave -0 there,
+/// `valu_tests::float_shortcuts_give_the_same_bits`), so on NVIDIA that form
+/// is [`rdna::LEGACY`]'s, which [`host_float`] gives.
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn float_shortcuts() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_SHORTCUTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLOAT_SHORTCUTS").is_some_and(|v| v == "1"))
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -1536,6 +1610,18 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_float_switches_parse_or_fall_back() {
+        use super::{LegacyMul, parse_legacy_mul, parse_set, rdna};
+        assert_eq!(parse_legacy_mul(None), LegacyMul::Spelled);
+        assert_eq!(parse_legacy_mul(Some(" plain ")), LegacyMul::Plain);
+        assert_eq!(parse_legacy_mul(Some("1")), LegacyMul::Spelled);
+        // VICTORY_HOST_FLOAT: none unless set.
+        assert_eq!(parse_set(None, 0, rdna::ALL), 0);
+        assert_eq!(parse_set(Some("5"), 0, rdna::ALL), rdna::MAX_MIN | rdna::MED3);
+        assert_eq!(parse_set(Some("0xff"), 0, rdna::ALL), rdna::ALL);
     }
     use super::container::SigElement;
     use super::shader::Shader;

@@ -1297,6 +1297,10 @@ mod tests {
         }
     }
 
+    // Left out of the build: it names `Shape::Half`, which this branch's
+    // `Shape` does not have (it came with the cool_fox f16-inline patch,
+    // 88399d4a), so the crate's tests did not compile.
+    #[cfg(any())]
     #[test]
     fn v_add_f16_inline_float_constants_are_not_zero_identity() {
         // Wave32 f16 sum reduction with an extra `v_add_f16 v1, <const>, v1`

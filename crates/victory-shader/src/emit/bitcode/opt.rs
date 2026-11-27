@@ -411,6 +411,23 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// Whether two values are one: the same value, or casts of the same
+    /// value to the same type (the lowering reads a register as a float
+    /// again for each operand; [`REUSE`] joins them only later).
+    pub(crate) fn same_value(&self, a: V, b: V) -> bool {
+        if a == b {
+            return true;
+        }
+        let of = |v: V| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!((of(a), of(b)), (Some(x), Some(y)) if x == y && self.type_of(a) == self.type_of(b))
+    }
+
     /// The bits of a 32-bit float that is a constant, given as one or as a
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {
