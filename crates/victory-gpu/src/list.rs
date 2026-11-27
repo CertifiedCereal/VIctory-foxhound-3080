@@ -280,10 +280,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was kept (`crate::host::coarse_ms`).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -317,6 +317,31 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// How long an idle host list may wait in [`IDLE`] before it is let go, in
+/// milliseconds (`VICTORY_LIST_POOL_IDLE_S=<s>`, 5 at least; unset: kept
+/// as long as the pool has room, as before). The pool is taken from its
+/// end, so the lists at its front wait for the next burst as large as the
+/// last, for the whole run: each with its allocators, the memory of the
+/// most it ever recorded, and its prelude (a host list cost 0.68 MB of
+/// private memory in run 69; up to 512 of them idle). Those idle longer are
+/// let go from the front (they ran and were reset: nothing of the card's
+/// names them). (Idea of skornuta/victory-fork ac2c1ee2,
+/// victory-memory-stack 0013, which ties it to VICTORY_ALLOCATOR_TRIM_S.)
+#[cfg(windows)]
+fn idle_most_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let s = std::env::var("VICTORY_LIST_POOL_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok())?;
+        tracing::info!(s = s.max(5), "idle host lists are let go after this long (VICTORY_LIST_POOL_IDLE_S)");
+        Some(s.max(5) * 1000)
+    })
+}
+
+/// Idle host lists let go for having waited too long ([`idle_most_ms`]),
+/// since the start.
+#[cfg(windows)]
+pub(crate) static IDLE_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -324,13 +349,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -357,9 +382,26 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::coarse_ms()));
             idle.1 += bytes;
         }
+    }
+    // The lists at the pool's front that waited too long go (dropped here,
+    // outside the pool's lock).
+    if let Some(most) = idle_most_ms() {
+        let gone: Vec<Idle> = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let now = crate::host::coarse_ms();
+            let old = idle.0.iter().take_while(|i| now.saturating_sub(i.2) > most).count();
+            let gone: Vec<Idle> = idle.0.drain(..old).collect();
+            idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+            gone
+        };
+        IDLE_LET_GO.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if !gone.is_empty() {
+            crate::host::trail(|| format!("sweep: {} idle host lists let go (VICTORY_LIST_POOL_IDLE_S)", gone.len()));
+        }
+        drop(gone);
     }
 }
 

@@ -1280,8 +1280,9 @@ pub(crate) struct HostList {
     indirects: indirects::Shared,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// it what the clamp notes about mesh records. In memory the CPU maps:
+    /// a buffer of its own, or a slot of a shared one ([`budget_pack`]).
+    budget: OnceLock<Option<Budget>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -1365,6 +1366,56 @@ fn fresh_open_line(frames: f64) {
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether host lists' state preludes come from one shared pool
+/// (`VICTORY_PRELUDE_POOL=1`; off by default). A prelude is recorded anew
+/// at every submission of its list and runs in that submission only, yet
+/// each list kept one of its own for its life: 1,083 preludes for 1,489
+/// lists in fx91, and an allocator with a list that recorded anything holds
+/// ~0.7-0.85 MB of private memory that a reset does not give back (run 69:
+/// 0.68 MB a host list; skornuta's RTX 5080 test: 0.85 MB). With the
+/// switch a prelude is taken from [`PRELUDES`] (or made) when recorded and
+/// given back through [`retire`], which the recording's own submission
+/// (counted in `STARTED` before the lists' steps) holds back until it and
+/// [`bury_lag`] more have finished: nothing resets an allocator the card
+/// may still run. Idle ones past [`PRELUDES_IDLE`] are let go.
+/// (Port of skornuta/victory-fork ed45dbc1, victory-memory-stack 0020;
+/// there the preludes were tagged with the submission's fence at each send
+/// path, here `retire` does it for every path, the relay's included.)
+fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The most idle preludes [`PRELUDES`] keeps.
+const PRELUDES_IDLE: usize = 64;
+
+/// A prelude of the shared pool ([`prelude_pool`]). Only the thread that
+/// submits records into one, and only after its last submission ran.
+struct Pooled(Prelude);
+
+// SAFETY: see `Pooled`: one thread at a time records into it, and the card
+// is done with it whenever it is in the pool.
+unsafe impl Send for Pooled {}
+
+/// The idle preludes of the shared pool ([`prelude_pool`]).
+static PRELUDES: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
+
+/// Gives a pooled prelude back to [`PRELUDES`] when dropped ([`retire`]
+/// drops it once the submissions running at its recording have finished).
+struct PreludeBack(Option<Pooled>);
+
+impl Drop for PreludeBack {
+    fn drop(&mut self) {
+        let Some(prelude) = self.0.take() else {
+            return;
+        };
+        let mut idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < PRELUDES_IDLE {
+            idle.push(prelude);
+        }
+    }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -1878,6 +1929,116 @@ static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 fn card_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
+}
+
+/// Whether host lists' mapped budget words share buffers
+/// (`VICTORY_BUDGET_PACK=1`; off by default). The words are 256 bytes, and
+/// each list made a shared buffer of its own for them: a committed buffer
+/// takes 64 KiB of the PC's memory (1,489 lists alive in fx91: ~93 MB).
+/// With the switch the words are a 256-byte slot of a 64 KiB buffer of
+/// [`BUDGET_SLABS`], zeroed when taken and given back behind the
+/// submissions running when its list goes ([`retire`]). Nothing names
+/// these buffers in a barrier: shaders write them through a root view
+/// (`VICTORY_INDIRECT_CARD_BUDGET=0`) or a copy writes the card copy's
+/// notes into them ([`HostList::card_budget_out`], implicit promotion from
+/// common, the slots apart). The card's copy stays a buffer of its own: a
+/// list moves it between states.
+/// (Port of skornuta/victory-fork 901d18d1, victory-memory-stack 0023.)
+fn budget_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+}
+
+const BUDGET_SLOT: u64 = 256;
+const BUDGET_SLAB: u64 = 64 << 10;
+
+/// The packed budgets' buffers (buffer, mapping, GPU address) and the free
+/// slots (buffer, offset).
+#[allow(clippy::type_complexity)]
+static BUDGET_SLABS: Mutex<(Vec<(ID3D12Resource, usize, u64)>, Vec<(usize, u64)>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// A host list's mapped budget words: a buffer of its own, or a slot of a
+/// shared one.
+enum Budget {
+    Own(ID3D12Resource, usize),
+    Packed(BudgetSlot),
+}
+
+/// A slot of [`BUDGET_SLABS`]: given back when dropped, behind the
+/// submissions running then.
+struct BudgetSlot {
+    buffer: ID3D12Resource,
+    slab: usize,
+    offset: u64,
+    data: usize,
+}
+
+/// Gives a slot back when dropped ([`retire`] drops it once the
+/// submissions running at the list's end have finished).
+struct BudgetFree(usize, u64);
+
+impl Drop for BudgetFree {
+    fn drop(&mut self) {
+        BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner()).1.push((self.0, self.1));
+    }
+}
+
+impl Drop for BudgetSlot {
+    fn drop(&mut self) {
+        retire(BudgetFree(self.slab, self.offset));
+    }
+}
+
+impl Budget {
+    fn new() -> Option<Budget> {
+        if !budget_pack() {
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLOT)?;
+            return Some(Budget::Own(buffer, data as usize));
+        }
+        let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if slabs.1.is_empty() {
+            let (buffer, data) = host()?.shared_buffer_now(BUDGET_SLAB)?;
+            name(&buffer, || "indirect budgets".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let at = slabs.0.len();
+            slabs.0.push((buffer, data as usize, gpu));
+            // Taken from the front: the slab's first slot first.
+            slabs.1.extend((0..BUDGET_SLAB / BUDGET_SLOT).rev().map(|k| (at, k * BUDGET_SLOT)));
+        }
+        let (slab, offset) = slabs.1.pop()?;
+        let (buffer, data, _) = &slabs.0[slab];
+        let (buffer, data) = (buffer.clone(), data + offset as usize);
+        // A slot given back holds its last list's words: zeroed, as a new
+        // buffer is.
+        // SAFETY: the slot's 256 mapped bytes, ours alone now (its last
+        // list's submissions ran).
+        unsafe { std::ptr::write_bytes(data as *mut u8, 0, BUDGET_SLOT as usize) };
+        Some(Budget::Packed(BudgetSlot { buffer, slab, offset, data }))
+    }
+
+    /// The mapped words' host address.
+    fn data(&self) -> usize {
+        match self {
+            Budget::Own(_, data) => *data,
+            Budget::Packed(slot) => slot.data,
+        }
+    }
+
+    /// The buffer the words lie in, and their offset in it.
+    fn place(&self) -> (&ID3D12Resource, u64) {
+        match self {
+            Budget::Own(buffer, _) => (buffer, 0),
+            Budget::Packed(slot) => (&slot.buffer, slot.offset),
+        }
+    }
+
+    /// The words' GPU address.
+    fn gpu(&self) -> u64 {
+        let (buffer, offset) = self.place();
+        // SAFETY: a live buffer.
+        unsafe { buffer.GetGPUVirtualAddress() + offset }
+    }
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -4347,7 +4508,7 @@ impl Host {
                 None,
             )?;
             let prelude = OnceLock::new();
-            if !lazy_prelude() {
+            if !lazy_prelude() && !prelude_pool() {
                 let _ = prelude.set(self.make_prelude());
             }
             #[cfg(feature = "diagnostics")]
@@ -7169,12 +7330,18 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
+        // A prelude of the shared pool ([`prelude_pool`]), or the list's own.
+        let pooled = prelude_pool().then(|| {
+            let idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            idle.or_else(|| host().and_then(|h| h.make_prelude()).map(Pooled))
+        });
+        let (allocator, list) = match &pooled {
+            Some(Some(Pooled((allocator, list)))) => (allocator, list),
+            Some(None) => fail(format_args!("no host list for a state prelude")),
+            None => match self.prelude.get_or_init(|| host().and_then(|h| h.make_prelude())).as_ref() {
+                Some((allocator, list)) => (allocator, list),
+                None => fail(format_args!("no host list for a state prelude")),
+            },
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
@@ -7202,7 +7369,13 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        let recorded = list.cast().ok();
+        if let Some(Some(prelude)) = pooled {
+            // Back to the pool once this submission (counted as started
+            // already) and those before it have run.
+            retire(PreludeBack(Some(prelude)));
+        }
+        recorded
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -7490,18 +7663,12 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let budget = self.budget.get_or_init(Budget::new).as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            let at = budget.data();
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -7526,8 +7693,11 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        match card {
+            // SAFETY: a live buffer.
+            Some(card) => Some(unsafe { card.GetGPUVirtualAddress() }),
+            None => Some(budget.gpu()),
+        }
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -7579,11 +7749,10 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let (Some(Some(card)), Some(Some(budget))) = (self.card_budget.get(), self.budget.get()) else {
             return;
         };
+        let (mapped, offset) = budget.place();
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -7592,7 +7761,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
