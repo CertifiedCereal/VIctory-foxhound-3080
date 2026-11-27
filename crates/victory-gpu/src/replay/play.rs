@@ -756,8 +756,18 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed; and
+        // "made not resident" (0x800). The layer makes nearly all its memory
+        // with that flag and then calls MakeResident (`host::resident`,
+        // VICTORY_WAIT_RESIDENT, on since 2026-11-25); a replay that kept the
+        // flag and never made the memory resident had the card fault at its
+        // first copy (device hung, 0x887A0006; the debug layer says nothing).
+        // `VICTORY_REPLAY_RESIDENT=make`: the flag kept and MakeResident called,
+        // as the layer does; `=0`: the flag kept and nothing else (as before).
+        let resident = std::env::var("VICTORY_REPLAY_RESIDENT").unwrap_or_default();
+        let resident = resident.trim();
+        let keep_not_resident = resident == "0" || resident == "make";
+        let drop: i32 = 0x1 | 0x8 | 0x20 | 0x1000 | if keep_not_resident { 0 } else { 0x800 };
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -804,7 +814,7 @@ impl Player {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
-                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+                Flags: D3D12_HEAP_FLAGS(h.flags & !drop),
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
@@ -826,7 +836,7 @@ impl Player {
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
             let mut desc = gpu::to_desc(&r.desc);
-            // The heaps' sharing flags are dropped (`DROP`): a resource of a
+            // The heaps' sharing flags are dropped (`drop`): a resource of a
             // heap opened from existing memory (shared across adapters) loses
             // its matching flag too, or the card refuses it (capture-1: 2612
             // resources not made, then the device lost).
@@ -860,7 +870,7 @@ impl Player {
                         };
                         self.device.CreateCommittedResource(
                             &p,
-                            D3D12_HEAP_FLAGS(flags & !DROP),
+                            D3D12_HEAP_FLAGS(flags & !drop),
                             &desc,
                             state,
                             clear,
@@ -914,6 +924,36 @@ impl Player {
         }
         if failed > 0 {
             self.note(format!("{failed} resources could not be made again"));
+        }
+        // What was made not resident (the recorded flag, kept): resident
+        // now, as the layer makes it, or (`VICTORY_REPLAY_RESIDENT=0`) left so.
+        let not_resident: Vec<ID3D12Pageable> = self
+            .frame
+            .heaps
+            .iter()
+            .filter(|h| h.flags & drop & 0x800 == 0 && h.flags & 0x800 != 0)
+            .filter_map(|h| self._heaps.get(&h.id).and_then(|x| x.cast().ok()))
+            .chain(self.frame.resources.iter().filter_map(|r| match &r.place {
+                Place::Committed { flags, .. } if *flags & drop & 0x800 == 0 && *flags & 0x800 != 0 => {
+                    self.objects.get(&r.id).and_then(|o| o.res.cast().ok())
+                }
+                _ => None,
+            }))
+            .collect();
+        if resident == "make" {
+            for all in not_resident.chunks(512) {
+                let all: Vec<Option<ID3D12Pageable>> = all.iter().cloned().map(Some).collect();
+                // SAFETY: live heaps and resources of the device's.
+                unsafe { self.device.MakeResident(&all) }.context("MakeResident")?;
+            }
+            tracing::info!("{} heaps and resources made not resident were made resident", not_resident.len());
+        } else if !not_resident.is_empty() {
+            self.note(format!(
+                "{} heaps and resources are left not resident (VICTORY_REPLAY_RESIDENT=0): the card faults at the first that is used",
+                not_resident.len()
+            ));
+        } else {
+            tracing::info!("the flag 'made not resident' dropped (VICTORY_REPLAY_RESIDENT=make: kept, and MakeResident called)");
         }
         if buffers != Buffers::AsRecorded {
             self.notes.push(format!(
