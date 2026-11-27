@@ -59,6 +59,14 @@ struct Ray {
     inverse: [V; 3],
 }
 
+/// Whether every ray-tracing node test answers "nothing hit"
+/// (`VICTORY_RAYS_MISS=1`; off by default). For runs without the structure
+/// builder, whose structures are never built.
+fn rays_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAYS_MISS").is_some_and(|v| v == "1"))
+}
+
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -123,6 +131,25 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        if rays_miss() {
+            // Every test answers "nothing hit": a box node no child
+            // ([`bvh::NONE`] in all four), a triangle [`bvh::MISS`]. Without
+            // the structure builder the title's structures are never built and
+            // its tracers walked whatever memory held (lamp and sun shadows,
+            // probes and reflections different in every run); with this they
+            // end at the first node, the same in every run.
+            let c = self.cur;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, f) in bvh::MISS.iter().enumerate() {
+                let triangle = self.s.m.i32(f.to_bits());
+                let r = self.s.m.select(c, is_box, none, triangle);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let pointer_high = wide.then(|| x[1]);
         let f: Vec<V> = x[1 + usize::from(wide)..]
             .iter()
