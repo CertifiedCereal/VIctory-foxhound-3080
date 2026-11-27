@@ -362,6 +362,12 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    let [both, one, none, exact, through] = emit::legacy_census();
+    println!(
+        "legacy       {} products ({:?}): {both} tested on both factors, {one} on one, {none} untested, {exact} exact without a test; {through} factors seen through",
+        both + one + none + exact,
+        emit::legacy_mul_mode()
+    );
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);

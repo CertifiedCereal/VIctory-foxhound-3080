@@ -347,22 +347,73 @@ pub fn host_float() -> u32 {
 }
 
 /// How the console's legacy products (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
-/// `v_mad_legacy_f32`: 0 times anything is +0) are written.
+/// `v_mad_legacy_f32`: 0 times anything is +0) are written
+/// (`VICTORY_LEGACY_MUL`). Every mode but `Spelled` and `Plain` also takes
+/// [`float_shortcuts`]'s exact forms (`x * x`, a constant 0 factor).
+///
+/// On an RTX 3080 (replay bench, capture-2) `Plain` took 39.7-42.8 ms against
+/// 48.7-58.8 ms spelled out: the guards cost far more there than their share
+/// of the instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyMul {
-    /// A product, two comparisons with 0 and a select, wherever no shortcut
-    /// of [`float_shortcuts`] applies.
+    /// Unset: `select(a == 0 || b == 0, +0, a * b)`, wherever no shortcut of
+    /// [`float_shortcuts`] applies.
     Spelled,
-    /// `VICTORY_LEGACY_MUL=plain`: every one as a plain product, which is the
-    /// legacy product except for the sign of a zero and where one factor is 0
-    /// and the other an infinity or NaN (NaN, where the console gives +0).
-    /// Wrong for such titles' code (`pow(0, 0)` as `exp2(0 * log2(0))`): only
-    /// to measure what the comparisons cost on a card.
+    /// `plain`: a plain product. Differs from the console for 0 times an
+    /// infinity or NaN (NaN, where the console gives +0) and in the sign of
+    /// a zero product (`0 * -5`: -0, the console +0). Wrong for the title's
+    /// `normalize` of a zero vector (`x * rsq(0)`): only to measure.
     Plain,
+    /// `operands`: the test moves onto the factors, the product stays a
+    /// product: `z = a == 0 || b == 0; (z ? +0 : a) * (z ? +0 : b)`. The same
+    /// bits as `Spelled` for every input (+0 times +0 is +0; otherwise the
+    /// factors are untouched); a consumer that adds (`v_mac_legacy_f32`, an
+    /// FMad's addend) now sees a plain product the driver may fuse with the
+    /// add, which changes only the rounding of `a * b + c`, as it does for
+    /// `v_mac_f32` already wherever the driver fuses.
+    Operands,
+    /// `mask`: no predicate, no select: the product's bits and-ed with
+    /// `(0 - umin(|a|, |b|)) >> 31` (arithmetic; the magnitudes as integers,
+    /// 0 exactly when a factor is ±0). The same bits as `Spelled` for every
+    /// input, and never fused.
+    Mask,
+    /// `dataflow`: no test where both factors are finite numbers by the
+    /// value-range test (constants, saturated values, fractions, sines,
+    /// integers converted, their sums, products and selects with bounded
+    /// magnitude), or one factor is a finite constant other than 0: the
+    /// plain product, whose zero may be -0 where the console's is +0. Where
+    /// one of the two is finite: `finite == 0 ? +0 : a * b` (one compare; the
+    /// same sign-of-zero difference where the other factor is ±0).
+    /// `operands` everywhere else (exact).
+    Dataflow,
+    /// `chain`: `Spelled`, but a factor that is itself `z ? +0 : m` (another
+    /// legacy product: a fifth of the factors in capture-2) is tested as
+    /// `z || m == 0` and multiplied as `m`, so the product no longer waits for
+    /// that select: `p = z1 ? 0 : m1; p * c` becomes
+    /// `(z1 || m1 == 0 || c == 0) ? +0 : m1 * c`. The same bits as `Spelled`
+    /// for every input.
+    Chain,
+    /// `sources`: a test only of what can bring an infinity or NaN by where
+    /// it comes from (`Module::may_be_special`): a division, a reciprocal
+    /// square root, a square root, a logarithm or exponential, integer
+    /// arithmetic on float bits. Values from memory (buffers,
+    /// constant buffers, textures, group memory) and the sums and products of
+    /// such are taken for numbers (halves widened too). Where neither factor
+    /// is special: the plain product; where one is: a test of the other only,
+    /// as `dataflow` does; both: `operands`. Differs from the console in the sign of a zero product and
+    /// where memory holds an infinity or NaN, a product or sum overflows, or
+    /// a value carried around a loop becomes one on a later pass (a loop's
+    /// value is taken for what enters it), and that meets a 0 (NaN where the
+    /// console gives +0). Not exact.
+    Sources,
 }
 
 /// `VICTORY_LEGACY_MUL`'s value.
 pub fn legacy_mul_mode() -> LegacyMul {
+    #[cfg(test)]
+    if let Some(m) = lower::TEST_LEGACY.get() {
+        return m;
+    }
     static MODE: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| parse_legacy_mul(std::env::var("VICTORY_LEGACY_MUL").ok().as_deref()))
 }
@@ -371,8 +422,22 @@ pub fn legacy_mul_mode() -> LegacyMul {
 fn parse_legacy_mul(value: Option<&str>) -> LegacyMul {
     match value.map(str::trim) {
         Some("plain") => LegacyMul::Plain,
+        Some("operands") => LegacyMul::Operands,
+        Some("mask") => LegacyMul::Mask,
+        Some("dataflow") => LegacyMul::Dataflow,
+        Some("chain") => LegacyMul::Chain,
+        Some("sources") => LegacyMul::Sources,
         _ => LegacyMul::Spelled,
     }
+}
+
+/// How many legacy products this process wrote in each form since it
+/// started: `[tested on both factors, tested on one, untested (the sign of a
+/// zero may differ; for plain also 0 times inf/NaN), exact without a test
+/// (x * x, a constant 0), factors seen through by `chain`]`. For `victory
+/// translate`'s summary.
+pub fn legacy_census() -> [u64; 5] {
+    lower::LEGACY_FORMS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// `VICTORY_FLOAT_SHORTCUTS=1`: forms of the console's float instructions that
@@ -1618,6 +1683,11 @@ mod tests {
         assert_eq!(parse_legacy_mul(None), LegacyMul::Spelled);
         assert_eq!(parse_legacy_mul(Some(" plain ")), LegacyMul::Plain);
         assert_eq!(parse_legacy_mul(Some("1")), LegacyMul::Spelled);
+        assert_eq!(parse_legacy_mul(Some("operands")), LegacyMul::Operands);
+        assert_eq!(parse_legacy_mul(Some("mask")), LegacyMul::Mask);
+        assert_eq!(parse_legacy_mul(Some("dataflow")), LegacyMul::Dataflow);
+        assert_eq!(parse_legacy_mul(Some("chain")), LegacyMul::Chain);
+        assert_eq!(parse_legacy_mul(Some("sources")), LegacyMul::Sources);
         // VICTORY_HOST_FLOAT: none unless set.
         assert_eq!(parse_set(None, 0, rdna::ALL), 0);
         assert_eq!(parse_set(Some("5"), 0, rdna::ALL), rdna::MAX_MIN | rdna::MED3);

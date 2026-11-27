@@ -1496,6 +1496,17 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`super::float_shortcuts`], for its thread only.
     pub(super) static TEST_SHORTCUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`super::legacy_mul_mode`], for its thread only.
+    pub(super) static TEST_LEGACY: std::cell::Cell<Option<super::LegacyMul>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`super::legacy_census`]'s counts.
+pub(super) static LEGACY_FORMS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Counts one legacy product of form `k` ([`super::legacy_census`]).
+fn legacy_form(k: usize) {
+    LEGACY_FORMS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The bits of [`super::rdna`] that count on this host.
@@ -4389,23 +4400,123 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
-    fn legacy_mul(&mut self, a: V, b: V) -> V {
+    /// `VICTORY_LEGACY_MUL=operands`: `z = a == 0 || b == 0`, then the
+    /// product of `z ? +0 : a` and `z ? +0 : b` (exact).
+    fn legacy_operands(&mut self, a: V, b: V) -> V {
+        legacy_form(0);
         let c = self.cur;
-        if super::legacy_mul_mode() == super::LegacyMul::Plain {
+        let zero = self.s.m.f32(0);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let a = self.s.m.select(c, z, zero, a);
+        let b = self.s.m.select(c, z, zero, b);
+        self.s.m.bin(c, Bin::Mul, a, b)
+    }
+
+    /// `0 × anything = 0`, as in D3D9 (`emit::LegacyMul` for the forms).
+    fn legacy_mul(&mut self, a: V, b: V) -> V {
+        use super::LegacyMul;
+        const BOTH: usize = 0;
+        const ONE: usize = 1;
+        const NONE: usize = 2;
+        const EXACT: usize = 3;
+        let c = self.cur;
+        let mode = super::legacy_mul_mode();
+        if mode == LegacyMul::Plain {
             // Not the console's for 0 times an infinity or NaN (measuring).
+            legacy_form(NONE);
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
-        if super::float_shortcuts() {
+        if super::float_shortcuts() || mode != LegacyMul::Spelled {
             // Exact for every input (`emit::float_shortcuts`).
             let (ka, kb) = (self.s.m.float_k(a), self.s.m.float_k(b));
             if ka == Some(0.0) || kb == Some(0.0) {
+                legacy_form(EXACT);
                 return self.s.m.f32(0);
             }
             if self.s.m.same_value(a, b) {
+                legacy_form(EXACT);
                 return self.s.m.bin(c, Bin::Mul, a, a);
             }
         }
+        let zero = self.s.m.f32(0);
+        match mode {
+            LegacyMul::Dataflow => {
+                let finite = |l: &Self, x: V| l.s.m.bounded(x, 12).is_some();
+                let number = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+                let (fa, fb) = (finite(self, a), finite(self, b));
+                if fa && fb || number(self, a) || number(self, b) {
+                    legacy_form(NONE);
+                    return self.s.m.bin(c, Bin::Mul, a, b);
+                }
+                if fa || fb {
+                    // Only where the finite one is ±0 can the product be NaN.
+                    let asked = if fa { a } else { b };
+                    let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                    let m = self.s.m.bin(c, Bin::Mul, a, b);
+                    legacy_form(ONE);
+                    return self.s.m.select(c, z, zero, m);
+                }
+                return self.legacy_operands(a, b);
+            }
+            LegacyMul::Operands => return self.legacy_operands(a, b),
+            LegacyMul::Sources => {
+                let finite = |l: &Self, x: V| l.s.m.bounded(x, 12).is_some() || !l.s.m.may_be_special(x, 32);
+                let (fa, fb) = (finite(self, a), finite(self, b));
+                if fa && fb {
+                    legacy_form(NONE);
+                    return self.s.m.bin(c, Bin::Mul, a, b);
+                }
+                if fa || fb {
+                    // The special one meets a 0 only where the other is one.
+                    let asked = if fa { a } else { b };
+                    let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                    let m = self.s.m.bin(c, Bin::Mul, a, b);
+                    legacy_form(ONE);
+                    return self.s.m.select(c, z, zero, m);
+                }
+                return self.legacy_operands(a, b);
+            }
+            LegacyMul::Chain => {
+                legacy_form(BOTH);
+                // A factor `z ? +0 : m` is 0 where `z` holds or `m` is 0, and
+                // `m` where it does not.
+                let part = |l: &mut Self, x: V| match l.s.m.zero_or(x) {
+                    Some((z, m)) => {
+                        legacy_form(4);
+                        let mz = l.s.m.cmp(c, pred::OEQ, m, zero);
+                        (l.s.m.bin(c, Bin::Or, z, mz), m)
+                    }
+                    None => (l.s.m.cmp(c, pred::OEQ, x, zero), x),
+                };
+                let (za, a) = part(self, a);
+                let (zb, b) = part(self, b);
+                let z = self.s.m.bin(c, Bin::Or, za, zb);
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                return self.s.m.select(c, z, zero, m);
+            }
+            LegacyMul::Mask => {
+                legacy_form(BOTH);
+                let (ia, ib) = (self.as_int(a), self.as_int(b));
+                let magnitude = self.s.m.i32(0x7FFF_FFFF);
+                let ma = self.s.m.bin(c, Bin::And, ia, magnitude);
+                let mb = self.s.m.bin(c, Bin::And, ib, magnitude);
+                let i32t = self.s.t.i32;
+                // UMin 40: 0 exactly when a factor is ±0 (a NaN's is not 0).
+                let least = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[ma, mb]);
+                let none = self.s.m.i32(0);
+                let negative = self.s.m.bin(c, Bin::Sub, none, least);
+                let k31 = self.s.m.i32(31);
+                let keep = self.s.m.bin(c, Bin::AShr, negative, k31);
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                let bits = self.as_int(m);
+                let kept = self.s.m.bin(c, Bin::And, bits, keep);
+                return self.as_float(kept);
+            }
+            LegacyMul::Spelled | LegacyMul::Plain => {}
+        }
+        legacy_form(BOTH);
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);

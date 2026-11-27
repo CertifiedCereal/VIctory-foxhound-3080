@@ -428,6 +428,93 @@ impl Module {
         matches!((of(a), of(b)), (Some(x), Some(y)) if x == y && self.type_of(a) == self.type_of(b))
     }
 
+    /// A float that is `cond ? +0 : value` (seen through a cast there and
+    /// back): `(cond, value)`. A legacy product is one.
+    pub(crate) fn zero_or(&self, v: V) -> Option<(V, V)> {
+        let inst = |v: V| match v {
+            V::Inst(i) => Some(&self.insts[i as usize].op),
+            _ => None,
+        };
+        let v = match inst(v) {
+            Some(Op::Cast(Cast::Bitcast, x)) => match inst(*x) {
+                Some(Op::Cast(Cast::Bitcast, y)) if self.type_of(*y) == self.type_of(v) => *y,
+                _ => return None,
+            },
+            _ => v,
+        };
+        match inst(v) {
+            Some(&Op::Select(cond, k, value))
+                if self.float_k(k).is_some_and(|k| k.to_bits() == 0) =>
+            {
+                Some((cond, value))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a value read as a float may be an infinity or NaN, taking what
+    /// memory holds (buffers, constant buffers, textures, group memory) and
+    /// the sums and products of numbers for numbers: `true` where it comes
+    /// from a division, a reciprocal square root, a square root, a logarithm
+    /// or exponential, integer arithmetic on the bits, or anything else this
+    /// does not know (`VICTORY_LEGACY_MUL=sources`). A loop's value whose back
+    /// edge is not joined yet is taken for what enters the loop. Not exact: a
+    /// product or sum can overflow, memory can hold either, and a loop can
+    /// make one on a later pass.
+    pub(crate) fn may_be_special(&self, v: V, depth: u32) -> bool {
+        self.special(v, depth, &mut HashMap::new())
+    }
+
+    /// [`Self::may_be_special`], with what is known so far (a value first
+    /// looked at too deep counts as special, wherever it is met again).
+    fn special(&self, v: V, depth: u32, seen: &mut HashMap<V, bool>) -> bool {
+        if let Some(&known) = seen.get(&v) {
+            return known;
+        }
+        let answer = self.special_of(v, depth, seen);
+        seen.insert(v, answer);
+        answer
+    }
+
+    fn special_of(&self, v: V, depth: u32, seen: &mut HashMap<V, bool>) -> bool {
+        let V::Inst(i) = v else {
+            // A constant: an infinity or NaN by its bits.
+            let bits = self.float_k(v).map(f32::to_bits).or_else(|| self.int_k(v).map(|(_, x)| x as u32));
+            return bits.is_none_or(|b| b & 0x7F80_0000 == 0x7F80_0000);
+        };
+        let Some(depth) = depth.checked_sub(1) else { return true };
+        let mut of = |x: V| self.special(x, depth, seen);
+        let floaty = self.type_ids.get(&TypeDef::Float).is_some_and(|&t| self.type_of(v) == Ty(t));
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
+            Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) if floaty => of(*a) || of(*b),
+            Op::Select(_, a, b) => of(*a) || of(*b),
+            // A loop's value before its back edge is joined: what enters the
+            // loop (taken for what it stays; not exact).
+            Op::Phi(incoming) => incoming.iter().any(|&(x, _)| of(x)),
+            Op::Extract(..) | Op::Load(_) => false,
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else { return true };
+                match (code, &args[1..]) {
+                    // Saturated.
+                    (7, [_]) => false,
+                    // Absolute value, a fraction, cosine, sine, roundings, a
+                    // lane's value of another: of what they take.
+                    (6 | 22 | 12 | 13 | 26..=29, [x]) => of(*x),
+                    (118, [x]) => of(*x),
+                    // A half widened: from memory, as above.
+                    (131, [_]) => false,
+                    // Maximum, minimum, FMad.
+                    (35 | 36, [a, b]) => of(*a) || of(*b),
+                    (46, [a, b, c]) => of(*a) || of(*b) || of(*c),
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
     /// The bits of a 32-bit float that is a constant, given as one or as a
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {
