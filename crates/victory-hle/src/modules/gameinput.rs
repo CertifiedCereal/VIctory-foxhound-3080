@@ -193,6 +193,98 @@ fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
 
+/// Whether what the title reads is logged once a second (`reads`):
+/// `VICTORY_INPUT_LOG=1`, or by default whenever keys are scripted
+/// (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`); `VICTORY_INPUT_LOG=0` never.
+fn read_log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_INPUT_LOG").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => std::env::var_os("VICTORY_KEYS").is_some() || std::env::var_os("VICTORY_KEYS_FILE").is_some(),
+    })
+}
+
+/// The title's reads since the last line of [`note_read`]: calls by (call,
+/// kind asked, device asked, device answered or none), and the last pad
+/// state and key count it was handed.
+#[derive(Default)]
+struct Reads {
+    since: Option<Instant>,
+    calls: Vec<(&'static str, u32, Option<usize>, Option<usize>, u32)>,
+    pads: u32,
+    /// Device, the reading's sequence, the device's newest sequence then, the state.
+    last_pad: Option<(usize, u64, u64, PadState)>,
+    keys: u32,
+    last_keys: usize,
+}
+
+static READS: LazyLock<Mutex<Reads>> = LazyLock::new(Mutex::default);
+
+/// What one read was: a lookup (`call`, asked for `kind` of `asked`,
+/// answered from `answered`), a pad state, or keys.
+enum Read {
+    Lookup(&'static str, u32, Option<usize>, Option<usize>),
+    Pad(usize, u64, u64, PadState),
+    Keys(usize),
+}
+
+/// Counts a read of the title's; once a second, one line of what it read
+/// (`read_log_on`): which calls, and the stick values it was last handed.
+fn note_read(read: Read) {
+    if !read_log_on() {
+        return;
+    }
+    let mut r = READS.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    let since = *r.since.get_or_insert(now);
+    match read {
+        Read::Lookup(call, kind, asked, answered) => {
+            match r.calls.iter_mut().find(|c| (c.0, c.1, c.2, c.3) == (call, kind, asked, answered)) {
+                Some(c) => c.4 += 1,
+                None => r.calls.push((call, kind, asked, answered, 1)),
+            }
+        }
+        Read::Pad(device, sequence, newest, pad) => {
+            r.pads += 1;
+            r.last_pad = Some((device, sequence, newest, pad));
+        }
+        Read::Keys(n) => {
+            r.keys += 1;
+            r.last_keys = n;
+        }
+    }
+    if now - since < Duration::from_secs(1) {
+        return;
+    }
+    let dev = |d: Option<usize>| d.map_or_else(|| "any".to_owned(), |d| d.to_string());
+    let calls: Vec<String> = r
+        .calls
+        .iter()
+        .map(|&(call, kind, asked, answered, n)| {
+            format!("{call} kind={kind:#x} device={}->{} x{n}", dev(asked), answered.map_or_else(|| "none".to_owned(), |d| d.to_string()))
+        })
+        .collect();
+    let pad = r.last_pad.map_or_else(
+        || "none".to_owned(),
+        |(d, seq, newest, p)| {
+            format!(
+                "device {d} reading {seq} (newest {newest}): left {:.2},{:.2} right {:.2},{:.2} triggers {:.2},{:.2} buttons {:#x}",
+                p.left_x, p.left_y, p.right_x, p.right_y, p.left_trigger, p.right_trigger, p.buttons
+            )
+        },
+    );
+    tracing::info!(
+        calls = %calls.join("; "),
+        pad_states = r.pads,
+        last_pad = %pad,
+        key_states = r.keys,
+        last_keys = r.last_keys,
+        "input the title read in the last second"
+    );
+    *r = Reads { since: Some(now), ..Reads::default() };
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -294,6 +386,12 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// The index of the device it is a reading of.
+    fn device_index(&self) -> usize {
+        // SAFETY: one of our devices, which live as long as their hub.
+        unsafe { (*self.device).index }
+    }
+
     fn kind(&self) -> u32 {
         match self.value {
             Value::Mouse(_) => MOUSE_KIND,
@@ -689,6 +787,7 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
+    note_read(Read::Lookup("current", kind, hub.index(device), found.map(|r| r.device_index())));
     hand(out, found)
 }
 
@@ -722,6 +821,8 @@ fn relative(
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
+        let call = if forward { "next (reference too old)" } else { "previous (reference too old)" };
+        note_read(Read::Lookup(call, kind, Some(index), None));
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
@@ -737,6 +838,8 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
+    let call = if forward { "next" } else { "previous" };
+    note_read(Read::Lookup(call, kind, Some(index), found.map(|r| r.device_index())));
     hand(out, found)
 }
 extern "system" fn next_reading(
@@ -770,7 +873,9 @@ extern "system" fn temporal_reading(
     };
     let state = hub.state();
     let history = &state.slots[index].history;
-    hand(out, history.iter().rev().find(|r| r.timestamp <= time))
+    let found = history.iter().rev().find(|r| r.timestamp <= time);
+    note_read(Read::Lookup("temporal", 0, Some(index), found.map(|r| r.device_index())));
+    hand(out, found)
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1093,13 +1198,22 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     let n = keys.len().min(count as usize);
     // SAFETY: the title passes room for `count` keys.
     unsafe { std::ptr::copy_nonoverlapping(keys.as_ptr(), out, n) };
+    note_read(Read::Keys(n));
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
-    match &reading(this).value {
+    let r = reading(this);
+    match &r.value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+            if read_log_on() {
+                // Is it the device's newest reading, or one the title kept?
+                // SAFETY: our device, whose hub lives for the process.
+                let device = unsafe { &*r.device };
+                let newest = unsafe { &*device.hub }.state().slots[device.index].history.back().map_or(0, |n| n.sequence);
+                note_read(Read::Pad(device.index, r.sequence, newest, *state));
+            }
             true
         }
         _ => false,
