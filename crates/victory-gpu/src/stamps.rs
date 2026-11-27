@@ -1,5 +1,5 @@
 //! Which view-heap slots shaders really read textures from: the slot stamps
-//! (`victory_shader::emit::SLOT_STAMPS`, `VICTORY_SLOT_STAMPS`, on unless 0).
+//! (`victory_shader::emit::SLOT_STAMPS`, `VICTORY_SLOT_STAMPS=1`; off unless set).
 //!
 //! The title picks most textures by an index it computes and tells nobody,
 //! so what the host sees of a texture ("asked for": a table read, a pass's
@@ -211,7 +211,7 @@ pub(crate) fn gpu() -> Option<u64> {
                 tracing::info!(
                     slots = STAMPS_COUNT,
                     every = every(),
-                    "slot stamps: shaders note the view-heap slots they read textures from (VICTORY_SLOT_STAMPS=0: not)"
+                    "slot stamps: shaders note the view-heap slots they read textures from (VICTORY_SLOT_STAMPS=1)"
                 );
                 *guard = Some(s);
                 GPU.store(gpu, Ordering::Relaxed);
@@ -266,6 +266,8 @@ pub(crate) struct Ages<'a> {
     now_ms: u64,
     /// A copy was read lately: what the stamps say is current.
     fresh: bool,
+    /// Rounds read so far.
+    round: u64,
 }
 
 impl Ages<'_> {
@@ -288,6 +290,19 @@ impl Ages<'_> {
     pub(crate) fn fresh(&self) -> bool {
         self.fresh
     }
+
+    /// Rounds read so far: a new one has news.
+    pub(crate) fn round(&self) -> u64 {
+        self.round
+    }
+
+    /// Whether a round sent after `ms` ([`crate::host::now_ms`]) found
+    /// `slot` stamped: a shader read a texture from it since about then
+    /// (a round covers the frames since the round before it).
+    pub(crate) fn read_after(&self, slot: u32, ms: u64) -> bool {
+        let seen = self.seen.get(slot as usize).copied().unwrap_or(0);
+        seen != 0 && u64::from(seen - 1) > ms
+    }
 }
 
 /// `f` over what the stamps say now; `None` without stamps (switched off, or
@@ -300,7 +315,7 @@ pub(crate) fn with<R>(f: impl FnOnce(&Ages) -> R) -> Option<R> {
     let s = guard.as_ref()?;
     let now_ms = crate::host::now_ms();
     let fresh = s.folded_ms != 0 && now_ms.saturating_sub(s.folded_ms) < 5000;
-    Some(f(&Ages { seen: &s.seen, since_ms: s.since_ms, now_ms, fresh }))
+    Some(f(&Ages { seen: &s.seen, since_ms: s.since_ms, now_ms, fresh, round: s.rounds }))
 }
 
 /// Rounds read so far, the slots the last found stamped, and how many slots

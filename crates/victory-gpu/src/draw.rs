@@ -901,25 +901,28 @@ fn full_card_pass() -> bool {
 /// "Nothing asked for" was what the host sees of a texture, and the title
 /// picks most by an index it computes and tells nobody: fx93 gave up Lucia's
 /// face while it was on screen (grey skin). With the slot stamps
-/// (`crate::stamps`, `VICTORY_SLOT_STAMPS`, on unless 0) a host copy also
-/// needs every slot that shows it unread by any shader for the idle time
-/// (`HostHeap::give_up_idle`). Unset, `VICTORY_TEXTURE_EVICT` is on with the
-/// stamps and off without them.
+/// (`crate::stamps`, `VICTORY_SLOT_STAMPS=1`) a host copy also needs every
+/// slot that shows it unread by any shader for the idle time
+/// (`HostHeap::give_up_idle`). Unset, `VICTORY_TEXTURE_EVICT` is on, as on
+/// foxhound-local-2 (the launchers set it to 0).
 fn give_up_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_TEXTURE_EVICT") {
-        Some(v) => v != "0",
-        None => crate::stamps::on(),
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_EVICT").is_none_or(|v| v != "0"))
 }
 
 /// [`give_up_on`]'s idle time, in milliseconds (`VICTORY_TEXTURE_EVICT_IDLE_S`:
-/// 10 s with the slot stamps, 20 without; at least 2).
+/// 60 s with the slot stamps, 20 without; at least 2).
+///
+/// 60 with the stamps, from skornuta/victory-fork's runs of the same design
+/// (victory-memory-stack 0010-0011, `VICTORY_BINDLESS_IDLE_S`): at 45 s 457
+/// copies came back within 2 s, at 60 s it was "a short pop-in" for a
+/// texture sampled again after the idle time. (The slot-stamps branch had
+/// 10 s; fx103 ran it at 45.)
 fn give_up_idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
         let s = std::env::var("VICTORY_TEXTURE_EVICT_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        s.unwrap_or(if crate::stamps::on() { 10 } else { 20 }).max(2) * 1000
+        s.unwrap_or(if crate::stamps::on() { 60 } else { 20 }).max(2) * 1000
     })
 }
 
@@ -942,8 +945,10 @@ const GIVE_UP_FRAMES: u64 = 60;
 /// them too); slots held for room made due again when room came back
 /// (`HostHeap::texture_slots_room`); host copies given up whose title
 /// texture was asked for again before they could be let go; host copies
-/// kept because a shader read them lately (the slot stamps).
-pub(crate) static GIVEN_UP: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// kept because a shader read them lately (the slot stamps); given-up slots
+/// a shader read again, made due (`VICTORY_STAMPS_UNPARK`), and of them
+/// those given up less than 10 s before.
+pub(crate) static GIVEN_UP: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Whether a texture that has its host copy is still brought up to date
 /// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=0`:
@@ -3175,19 +3180,28 @@ impl State {
         if now < next || NEXT_MS.compare_exchange(next, now + 5000, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return;
         }
-        let [rounds, went, bytes, slots, passed, back, asked, sampled] =
+        let [rounds, went, bytes, slots, passed, back, asked, sampled, again, soon] =
             GIVEN_UP.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let (held, given_up) = host.texture_slots_waiting_for_room();
-        if rounds == 0 && back == 0 && held == 0 && given_up == 0 {
+        if rounds == 0 && back == 0 && held == 0 && given_up == 0 && again == 0 {
             return;
         }
+        // (Only with the switch, so the line reads as before without it.)
+        let unpark = if crate::descriptor::host::stamps_unpark() {
+            format!(
+                "; {again} given-up slots a shader read again made due at once (VICTORY_STAMPS_UNPARK), {soon} of them \
+                 given up less than 10 s before"
+            )
+        } else {
+            String::new()
+        };
         tracing::info!(
             "textures picked by index, room for what shaders ask for now (VICTORY_TEXTURE_EVICT=0: off), in the last 5 seconds: \
              {rounds} rounds on a full card gave up {went} host copies nothing asked for in {} s ({} MB), their {slots} slots \
              show the grey stand-in until room comes; {passed} idle copies passed over (held by something else too), {asked} \
              asked for again before they went, {sampled} kept because a shader read them lately (slot stamps: {}); {back} \
              slots held for room made due again when room came back; now {held} slots wait for room, {given_up} given-up \
-             slots wait to be shown again",
+             slots wait to be shown again{unpark}",
             give_up_idle_ms() / 1000,
             bytes >> 20,
             if crate::stamps::on() { "on" } else { "off" },
@@ -3315,6 +3329,14 @@ impl State {
             if room {
                 let back = host.texture_slots_room(frame);
                 GIVEN_UP[5].fetch_add(back as u64, Ordering::Relaxed);
+            }
+            // Given-up slots a shader read again: due now, room or not
+            // (`VICTORY_STAMPS_UNPARK=1`; without room they wait for it as
+            // any slot does, and make it).
+            if crate::descriptor::host::stamps_unpark() {
+                let (again, soon) = host.texture_slots_read_again(frame);
+                GIVEN_UP[8].fetch_add(again, Ordering::Relaxed);
+                GIVEN_UP[9].fetch_add(soon, Ordering::Relaxed);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.

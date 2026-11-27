@@ -342,6 +342,14 @@ fn idle_most_ms() -> Option<u64> {
 #[cfg(windows)]
 pub(crate) static IDLE_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// For the memory line (`crate::memline`): host lists idle in the pool now,
+/// and the bytes of upload memory they keep.
+#[cfg(windows)]
+pub(crate) fn idle_lists() -> (u64, u64) {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    (idle.0.len() as u64, idle.1)
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]

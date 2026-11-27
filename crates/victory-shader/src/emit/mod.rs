@@ -166,7 +166,8 @@ thread_local! {
 }
 
 /// Whether translated shaders note which view-heap slots they read textures
-/// from (`shader.rs` [`SLOT_STAMPS`]): on unless `VICTORY_SLOT_STAMPS=0`.
+/// from (`shader.rs` [`SLOT_STAMPS`]): `VICTORY_SLOT_STAMPS=1` (memstack2:
+/// off unless set; on unless 0 on the slot-stamps branch).
 /// Every texture handle a shader makes from the view heap also stores a 1 at
 /// its slot in the host's stamps buffer, so the host knows which host copies
 /// of textures picked by index are really sampled (`victory-gpu` `stamps.rs`).
@@ -180,7 +181,7 @@ pub fn slot_stamps() -> bool {
     #[cfg(not(test))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_STAMPS").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_STAMPS").is_some_and(|v| v == "1"))
     }
 }
 

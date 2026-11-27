@@ -90,7 +90,6 @@ fn build() -> [u8; 32] {
             "VICTORY_FLOAT_SHORTCUTS",
             "VICTORY_LEGACY_MUL",
             "VICTORY_HOST_FLOAT",
-            "VICTORY_SLOT_STAMPS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -107,6 +106,14 @@ fn build() -> [u8; 32] {
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
+        // So are the slot stamps (`victory_shader::emit::slot_stamps`,
+        // `VICTORY_SLOT_STAMPS=1`): only while they are on, so that the
+        // translations cached without them (every tree before memstack2)
+        // are still served without them.
+        if victory_shader::emit::slot_stamps() {
+            bytes.extend_from_slice(b"VICTORY_SLOT_STAMPS=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
