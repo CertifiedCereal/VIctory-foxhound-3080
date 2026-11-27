@@ -2564,17 +2564,23 @@ impl HostHeap {
     /// else holds too (a slot of another heap, a slot a draw made, a list)
     /// is passed over. Returns the title textures given up so (their host
     /// copies are now held by nothing but their title texture, for
-    /// `crate::resource::let_go_given_up`), the slots made stand-ins, and
-    /// the copies passed over.
+    /// `crate::resource::let_go_given_up`), the slots made stand-ins, the
+    /// copies passed over, and the copies kept because a shader read them.
+    ///
+    /// With the slot stamps (`crate::stamps`): a host copy goes only if no
+    /// shader read a texture from any slot that shows it for `idle_ms`
+    /// (picked by index, which the host does not see otherwise); while the
+    /// stamps are not current (no copy of them read lately), none goes.
     pub(crate) fn give_up_idle(
         &self,
         idle: &[crate::resource::IdleCopy],
         budget: u64,
         frame: u64,
-    ) -> (Vec<crate::resource::IdleCopy>, u64, u64) {
+        idle_ms: u64,
+    ) -> (Vec<crate::resource::IdleCopy>, u64, u64, u64) {
         use windows::core::Interface;
         if self.sampler || idle.is_empty() || budget == 0 {
-            return (Vec::new(), 0, 0);
+            return (Vec::new(), 0, 0, 0);
         }
         let wanted: std::collections::HashSet<usize> = idle.iter().map(|c| c.texture).collect();
         let mut by_texture: std::collections::HashMap<usize, Vec<u32>> = std::collections::HashMap::new();
@@ -2586,11 +2592,35 @@ impl HostHeap {
                 }
             }
         }
+        // The textures a shader read lately through any slot that shows them.
+        let sampled: std::collections::HashSet<usize> = if crate::stamps::on() {
+            let known = crate::stamps::with(|ages| {
+                ages.fresh().then(|| {
+                    by_texture
+                        .iter()
+                        .filter(|(_, slots)| slots.iter().any(|&slot| !ages.idle(slot, idle_ms)))
+                        .map(|(&texture, _)| texture)
+                        .collect()
+                })
+            });
+            match known.flatten() {
+                Some(sampled) => sampled,
+                // Not known: nothing is idle.
+                None => return (Vec::new(), 0, 0, 0),
+            }
+        } else {
+            std::collections::HashSet::new()
+        };
         let holds = |slot: u32, host: usize| self.kept_in(slot).is_some_and(|r| r.as_raw() as usize == host);
         let (mut given, mut slots, mut passed, mut bytes) = (Vec::new(), Vec::new(), 0u64, 0u64);
+        let mut kept_sampled = 0u64;
         for copy in idle {
             if bytes >= budget {
                 break;
+            }
+            if sampled.contains(&copy.texture) {
+                kept_sampled += 1;
+                continue;
             }
             let holding: Vec<u32> = by_texture
                 .get(&copy.texture)
@@ -2641,7 +2671,41 @@ impl HostHeap {
                 textures.give_up(slot, frame);
             }
         }
-        (given, slots.len() as u64, passed)
+        (given, slots.len() as u64, passed, kept_sampled)
+    }
+
+    /// For the line of the slot stamps: of the title slots the pass over
+    /// textures picked by index made show a host copy
+    /// ([`HostHeap::texture_slot_served`]), how many there are, how many a
+    /// shader read a texture from within `idle_ms`, and the title textures
+    /// shown by slots none of which was read in that time (their host
+    /// copies: what the stamps would let go). `None` without current stamps.
+    pub(crate) fn stamp_census(&self, idle_ms: u64) -> Option<(u64, u64, std::collections::HashSet<usize>)> {
+        if self.sampler {
+            return None;
+        }
+        let served: Vec<(u32, usize)> = {
+            let served = self.served.lock().unwrap_or_else(|e| e.into_inner());
+            served.iter().map(|(&slot, &texture)| (slot, texture)).collect()
+        };
+        crate::stamps::with(|ages| {
+            if !ages.fresh() {
+                return None;
+            }
+            let mut read = 0u64;
+            let mut busy = std::collections::HashSet::new();
+            let mut all = std::collections::HashSet::new();
+            for &(slot, texture) in &served {
+                all.insert(texture);
+                if !ages.idle(slot, idle_ms) {
+                    read += 1;
+                    busy.insert(texture);
+                }
+            }
+            all.retain(|t| !busy.contains(t));
+            Some((served.len() as u64, read, all))
+        })
+        .flatten()
     }
 
     /// See [`TextureQueue::room`].

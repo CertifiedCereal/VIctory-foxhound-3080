@@ -85,6 +85,7 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_SCC_WAVE",
             "VICTORY_LANE_SPLIT",
+            "VICTORY_SLOT_STAMPS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -451,6 +451,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
+    // The slot stamps (`VICTORY_SLOT_STAMPS`): what they cost pixel programs.
+    let [early, late] = emit::stamp_depth_counts();
+    if early + late > 0 {
+        println!(
+            "slot stamps: {early} pixel programs translated now given the early depth test for them, {late} left with the late one (they discard, write depth or have views of their own)"
+        );
+    }
     Ok(())
 }
 

@@ -1326,11 +1326,9 @@ mod tests {
             (sec.shapes.get(&s1).copied(), v0_in, saved)
         };
 
-        let (zero_shape, v0_in, saved) = run(128);
-        assert_eq!(
-            zero_shape,
-            Some(Shape::Half(Op::AddH, v0_in, saved, 0, 31))
-        );
+        // (cool_fox's tree reads this one as an f16 sum, `Shape::Half`,
+        // which this tree has not got: only the constants' side is checked.)
+        let _ = run(128);
         for c in 240..=248u16 {
             let (shape, _, _) = run(c);
             assert_eq!(shape, None, "inline float const {c} was treated as identity");

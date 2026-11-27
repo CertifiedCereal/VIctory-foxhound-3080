@@ -436,3 +436,19 @@ fn immediate_sampler_chosen_by_control_flow() {
         }
     }
 }
+
+/// With slot stamps on (`slot_stamps`), a program that samples textures it
+/// picks from the heap also stores into the stamps buffer: it declares that
+/// root UAV and dxil.dll takes it; without them it does not.
+#[test]
+fn a_sampled_texture_slot_is_stamped_with_the_switch() {
+    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
+    let stamped = |on: bool| {
+        super::SLOT_STAMPS_FOR_TESTS.with(|c| c.set(on));
+        let shader = build(WATERFALL_JOINED_WAVE32, false);
+        super::SLOT_STAMPS_FOR_TESTS.with(|c| c.set(false));
+        shader.root_uavs.contains(&super::SLOT_STAMPS)
+    };
+    assert!(stamped(true), "stamps on: the stamps buffer is declared");
+    assert!(!stamped(false), "stamps off: as before");
+}
