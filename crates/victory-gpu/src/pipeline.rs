@@ -357,7 +357,51 @@ pub(crate) fn builder_runs() -> bool {
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
     b.whole = true;
+    BUILT_AT.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// The frame in which the builder first ran whole (`u64::MAX`: not yet).
+#[cfg(windows)]
+static BUILT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Whether a dispatch of the title pipeline `this` is held back because it
+/// walks the builder's structures and the builder (asked for with
+/// `VICTORY_BVH_BUILDER=1`) has not run whole yet: until then the structures
+/// are whatever lay in that memory, and a walk of them (the title bounds it at
+/// 65,535 steps a wave) gives garbage or outlasts the GPU timeout. After
+/// upstream #2311 (Marvisak/VIctory 481a9aec). `VICTORY_BVH_WALK_WAIT=0`: not
+/// held.
+#[cfg(windows)]
+pub(crate) fn walk_held(this: This) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_WALK_WAIT").is_none_or(|v| v != "0")
+    });
+    if !on || this.is_null() || !pipeline(this).walks_bvh {
+        return false;
+    }
+    let at = BUILT_AT.load(std::sync::atomic::Ordering::Relaxed);
+    at == u64::MAX || crate::frame::current() <= at
+}
+
+/// Whether a console container's programs walk acceleration structures
+/// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`).
+#[cfg(windows)]
+fn walks_bvh(container: &[u8]) -> bool {
+    use victory_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    c.part(FourCC::DXIL)
+        .and_then(|part| victory_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| {
+            programs.iter().any(|p| {
+                victory_shader::gfx10::decode(&p.code)
+                    .is_ok_and(|insts| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+            })
+        })
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -421,6 +465,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Whether one of its programs walks the builder's structures
+    /// (`image_bvh*_intersect_ray`, [`walk_held`]).
+    #[cfg(windows)]
+    walks_bvh: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -582,6 +630,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let walks_bvh = !builder && shaders.iter().any(|s| walks_bvh(&s.container));
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -595,6 +645,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        walks_bvh,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

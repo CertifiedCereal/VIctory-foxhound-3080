@@ -688,6 +688,8 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                // Everything before it in the line has been sent.
+                crate::memory::present_sent(shown.frame);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -854,6 +856,18 @@ pub(super) fn drain() {
     LANE.drain();
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
+}
+
+/// Waits until no present is in the line: every submission the title made
+/// before its last present has been sent (`crate::memory`'s wait at a present
+/// for the sizes asked of the structure builder). Not on our own thread.
+pub(super) fn sent_through_present() {
+    if OURS.get() {
+        return;
+    }
+    let began = Instant::now();
+    LANE.wait_presents(0);
+    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
 /// A submission of `lists` to queue `this`.

@@ -1110,15 +1110,8 @@ impl Memory {
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
 
-/// Whether a submission that asks for the sizes of structures is waited for,
-/// and landed, before the title goes on (`VICTORY_BVH_SIZES_WAIT=1`; off).
-///
-/// Off: it does not help. In run light-15, with it, 33 of 154 copies had the
-/// slot's old size still (all of them recorded one frame after the size was
-/// asked for) against 53 of 230 in light-11, 48 of 275 dynamic structures
-/// were good, and the title asks in every frame, so every frame waits (109 ms
-/// against 90). The title reads the slot before our submission of the asking
-/// list is through, or reads it for another purpose; not known.
+/// The sizes the structure builder is asked for, and when they are in title
+/// memory (`VICTORY_BVH_SIZES_WAIT`).
 ///
 /// The title asks for a new structure's compacted size (a program of one
 /// thread stores it into a small buffer), reads it a frame or two later
@@ -1128,10 +1121,246 @@ const SIZES: usize = usize::MAX - (9 << 33);
 /// wrote over its neighbours: of 230 such copies of run light-11, 99 were
 /// asked for two frames earlier and landed in that frame, none of those with
 /// the right size.
-fn sizes_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+///
+/// Why the wait at the submission (`=submit`, what `=1` was) did not help (run
+/// light-15: 33 of 154 copies still had the slot's old size, and 20 ms a frame
+/// more): with `VICTORY_THIN=1` (`crate::queue::behind`) the title's
+/// `ExecuteCommandLists` only puts the lists in the line and returns; our
+/// thread translates, sends and (with the switch) waits for them later, and
+/// a present returns as soon as the present before it was sent
+/// (`VICTORY_SUBMIT_FRAMES`, 1). So the title is a frame ahead of our sending
+/// and the card's landing is behind that; the wait held up our thread only,
+/// never the title's, which read the slot meanwhile.
+///
+/// What is done now (`=1` or `=present`): every asking gets a ticket, a word of
+/// ours written as a bottom-of-pipe write of its list, which the thread that
+/// lands flights does after it has merged what the flight's shaders wrote
+/// (`Host::relay_land`): so a written ticket says the size is in title memory.
+/// At each present the title's thread waits until the askings of that frame
+/// (`VICTORY_BVH_SIZES_LAG=1`: of the frame before) have landed. The title
+/// reads a frame or two later, after a present, so it reads the size.
+mod sizes {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+    use std::sync::{Arc, Mutex};
+
+    use crate::host::HostList;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Mode {
+        Off,
+        /// The submission that asks is waited for by the thread that sends it.
+        Submit,
+        /// The title's present waits for the askings of its frame.
+        Present,
+    }
+
+    pub(super) fn mode() -> Mode {
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let mode = match std::env::var("VICTORY_BVH_SIZES_WAIT").as_deref() {
+                Ok("1") | Ok("present") => Mode::Present,
+                Ok("submit") => Mode::Submit,
+                _ => Mode::Off,
+            };
+            if mode == Mode::Present {
+                tracing::info!(
+                    lag = lag(),
+                    most_ms = most_ms(),
+                    "the sizes the structure builder is asked for are in title memory before the title goes on from a present (VICTORY_BVH_SIZES_WAIT)"
+                );
+            }
+            mode
+        })
+    }
+
+    /// Whether askings get tickets: for the wait, or for the trace.
+    pub(super) fn wanted() -> bool {
+        #[cfg(feature = "diagnostics")]
+        if super::trace::on() {
+            return true;
+        }
+        mode() == Mode::Present
+    }
+
+    /// Frames between the asking and the present that waits for it
+    /// (`VICTORY_BVH_SIZES_LAG`, 0: the present of its own frame; at most 2).
+    fn lag() -> u64 {
+        static LAG: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *LAG.get_or_init(|| std::env::var("VICTORY_BVH_SIZES_LAG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2))
+    }
+
+    /// The longest a present waits (`VICTORY_BVH_SIZES_WAIT_MS`, 250): the
+    /// card may be stuck, or a list never landed.
+    fn most_ms() -> u64 {
+        static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *MS.get_or_init(|| std::env::var("VICTORY_BVH_SIZES_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250).max(1))
+    }
+
+    /// Tickets' words: ours, never given back (a bottom-of-pipe write may come
+    /// after the asking is forgotten). Ticket `n` is word `n % RING`, landed
+    /// when it holds `n` or more.
+    const RING: usize = 4096;
+    static WORDS: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn word(seq: u64) -> &'static AtomicU64 {
+        &WORDS[(seq % RING as u64) as usize]
+    }
+
+    /// Whether what asking `seq` asked for is in title memory.
+    pub(super) fn landed(seq: u64) -> bool {
+        word(seq).load(Acquire) >= seq
+    }
+
+    struct Ticket {
+        seq: u64,
+        /// The frame whose submissions its list went with (1 + the presents
+        /// sent before it); 0: not sent yet.
+        sent: AtomicU64,
+        /// Presents sent when it was asked.
+        made: u64,
+        /// A wait for it ran out: not waited for again.
+        given_up: AtomicBool,
+    }
+
+    /// Tickets not landed yet.
+    static TICKETS: Mutex<Vec<Arc<Ticket>>> = Mutex::new(Vec::new());
+    /// The last present the host was given (the title's count, from 1).
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    /// Since the last line: askings, presents that waited, tickets waited
+    /// for, microseconds, waits that ran out, tickets dropped as never sent,
+    /// as never landed.
+    static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    /// Frames a ticket is kept for.
+    const OLD: u64 = 16;
+    /// Tickets kept, at most.
+    const MOST: usize = RING / 2;
+
+    /// An asking recorded into `list`: its ticket's number.
+    pub(super) fn asked(list: &HostList) -> u64 {
+        let seq = NEXT.fetch_add(1, Relaxed) + 1;
+        STATS[0].fetch_add(1, Relaxed);
+        let ticket = Arc::new(Ticket { seq, sent: AtomicU64::new(0), made: SENT.load(Relaxed), given_up: AtomicBool::new(false) });
+        let at_submit = ticket.clone();
+        // At its submission, on the thread that sends it, in the order of the
+        // presents (`present_sent`); a second run of the list keeps the first.
+        list.defer_host(move || {
+            let _ = at_submit.sent.compare_exchange(0, SENT.load(Acquire) + 1, Relaxed, Relaxed);
+        });
+        // When it has landed: after the merge of the flight's results.
+        list.defer_write(word(seq).as_ptr().cast(), crate::queue::Written::Value(seq), 8);
+        let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if tickets.len() < MOST {
+            tickets.push(ticket);
+        }
+        seq
+    }
+
+    /// The host was given the title's present `frame`: what was sent before
+    /// it was its frame's, or earlier.
+    pub(crate) fn present_sent(frame: u64) {
+        SENT.fetch_max(frame, Release);
+    }
+
+    /// At the title's present `frame`, on its thread: waits until what the
+    /// askings of frame `frame - lag` and before asked for is in title memory.
+    pub(crate) fn at_present(frame: u64) {
+        if mode() != Mode::Present {
+            return;
+        }
+        let lag = lag();
+        if lag == 0 {
+            // This frame's submissions sent, so their tickets are known.
+            crate::queue::sent_through_present();
+        }
+        let until = frame.saturating_sub(lag);
+        let sent_now = SENT.load(Acquire);
+        let waiting: Vec<Arc<Ticket>> = {
+            let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+            tickets.retain(|t| {
+                if landed(t.seq) {
+                    return false;
+                }
+                let sent = t.sent.load(Relaxed);
+                if sent == 0 && t.made + OLD < sent_now {
+                    STATS[5].fetch_add(1, Relaxed);
+                    return false;
+                }
+                if sent != 0 && sent + OLD < frame {
+                    STATS[6].fetch_add(1, Relaxed);
+                    return false;
+                }
+                true
+            });
+            tickets
+                .iter()
+                .filter(|t| (1..=until).contains(&t.sent.load(Relaxed)) && !t.given_up.load(Relaxed))
+                .cloned()
+                .collect()
+        };
+        if !waiting.is_empty() {
+            let _waiting = crate::timeline::span("a present waits for the sizes asked of the structure builder");
+            let began = std::time::Instant::now();
+            let deadline = began + std::time::Duration::from_millis(most_ms());
+            STATS[1].fetch_add(1, Relaxed);
+            STATS[2].fetch_add(waiting.len() as u64, Relaxed);
+            'all: for t in &waiting {
+                loop {
+                    let now = word(t.seq).load(Acquire);
+                    if now >= t.seq {
+                        break;
+                    }
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        STATS[4].fetch_add(1, Relaxed);
+                        waiting.iter().filter(|t| !landed(t.seq)).for_each(|t| t.given_up.store(true, Relaxed));
+                        break 'all;
+                    }
+                    // SAFETY: a word of ours; the bottom-of-pipe write wakes
+                    // whoever waits on it (`Written::write`), and the wait is
+                    // short in case that is missed.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::WaitOnAddress(
+                            word(t.seq).as_ptr().cast_const().cast(),
+                            (&raw const now).cast(),
+                            size_of::<u64>(),
+                            left.as_millis().clamp(1, 10) as u32,
+                        );
+                    }
+                }
+            }
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        }
+        report(frame);
+    }
+
+    /// Every ten seconds or so, with the wait on.
+    fn report(frame: u64) {
+        static FROM: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+        let mut from = FROM.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let (since, first) = *from.get_or_insert((now, frame));
+        if now.duration_since(since).as_secs_f64() < 10.0 {
+            return;
+        }
+        *from = Some((now, frame));
+        let frames = frame.saturating_sub(first).max(1) as f64;
+        let s: Vec<u64> = STATS.iter().map(|s| s.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "sizes asked of the structure builder, per frame: {:.1} askings; {:.2} presents waited for {:.1} of them, {:.2} ms; \
+             since the last line {} waits ran out (VICTORY_BVH_SIZES_WAIT_MS), {} askings were never sent, {} never landed",
+            s[0] as f64 / frames,
+            s[1] as f64 / frames,
+            s[2] as f64 / frames,
+            s[3] as f64 / 1000.0 / frames,
+            s[4],
+            s[5],
+            s[6]
+        );
+    }
 }
+
+pub(crate) use sizes::{at_present, present_sent};
 
 /// Whether a dispatch of the builder is its program of a structure's size:
 /// one thread, the structure's address and what to store (1: the compacted
@@ -1145,7 +1374,7 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
-    let asked = sizes_wait() && lists.any(|l| l.used(SIZES));
+    let asked = sizes::mode() == sizes::Mode::Submit && lists.any(|l| l.used(SIZES));
     if asked {
         static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1270,8 +1499,20 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
-        list.first_use(SIZES);
+    if builds && asks_size(written, constants, threads) {
+        if sizes::mode() == sizes::Mode::Submit {
+            list.first_use(SIZES);
+        }
+        if sizes::wanted() {
+            let seq = sizes::asked(list);
+            // (The trace follows the compacted sizes alone.)
+            #[cfg(feature = "diagnostics")]
+            if constants[2] == 1 {
+                let structure = u64::from(constants[0]) | u64::from(constants[1]) << 32;
+                m.trace.ticket(frame, structure, written[0], seq);
+            }
+            let _ = seq;
+        }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
@@ -1432,9 +1673,28 @@ mod trace {
         /// By structure, what its size was when last seen to change.
         sizes: HashMap<u64, (u64, u64)>,
         said: u32,
+        /// By structure, its latest asking of the compacted size: the frame,
+        /// the slot, the ticket (`super::sizes`), and the size the slot held
+        /// when the ticket was first seen landed.
+        tickets: HashMap<u64, (u64, u64, u64, Option<u64>)>,
+        /// Copies to a place of a structure's size not looked at yet: the
+        /// frame, from, to.
+        copies: Vec<(u64, u64, u64)>,
+        /// Copies looked at lately: where to, (bytes, frame).
+        dests: std::collections::BTreeMap<u64, (u64, u64)>,
+        /// Since the last summary: copies looked at, of them over another one
+        /// copied lately, whose size never landed (or reads as nothing
+        /// sensible), whose structure was never seen asked.
+        counts: [u64; 4],
+        summary: u64,
     }
 
-    fn on() -> bool {
+    /// Copies whose places are compared, frames back.
+    const LATELY: u64 = 30;
+    /// A size beyond this is not one.
+    const SIZE_MOST: u64 = 256 << 20;
+
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1"))
     }
@@ -1473,6 +1733,79 @@ mod trace {
             for i in gone.into_iter().rev() {
                 self.asked.swap_remove(i);
             }
+            self.check_copies(frame);
+        }
+
+        /// An asking of `structure`'s compacted size into `slot`, ticket `seq`.
+        pub(super) fn ticket(&mut self, frame: u64, structure: u64, slot: u64, seq: u64) {
+            if on() {
+                self.tickets.insert(structure, (frame, slot, seq, None));
+            }
+        }
+
+        /// Copies whose structure's size has landed: is the place the title
+        /// took for it, at the size that landed, over another copied lately?
+        /// (The title took the place at the size it read; where that was the
+        /// slot's old, smaller one, the next place it took lies inside this
+        /// one, which is what these find.)
+        fn check_copies(&mut self, frame: u64) {
+            // A ticket's size as soon as it is seen landed, before the slot
+            // is asked into again.
+            for t in self.tickets.values_mut() {
+                if t.3.is_none() && super::sizes::landed(t.2) {
+                    t.3 = Some(value(t.1));
+                }
+            }
+            self.tickets.retain(|_, t| t.0 + 4 * LATELY >= frame);
+            let mut i = 0;
+            while i < self.copies.len() {
+                let (then, from, to) = self.copies[i];
+                let Some(&(_, slot, _, size)) = self.tickets.get(&from) else {
+                    self.counts[3] += 1;
+                    self.copies.swap_remove(i);
+                    continue;
+                };
+                let Some(size) = size else {
+                    if frame > then + 2 * LATELY {
+                        self.counts[2] += 1;
+                        self.copies.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                };
+                self.copies.swap_remove(i);
+                if size == 0 || size > SIZE_MOST {
+                    self.counts[2] += 1;
+                    continue;
+                }
+                self.counts[0] += 1;
+                let over = self
+                    .dests
+                    .range(to.saturating_sub(SIZE_MOST)..to + size)
+                    .find(|&(&at, &(bytes, _))| at != to && at + bytes > to)
+                    .map(|(&at, &(bytes, f))| (at, bytes, f));
+                if let Some((at, bytes, f)) = over {
+                    self.counts[1] += 1;
+                    self.say(format!(
+                        "frame {frame}: copy of {from:#x} to {to:#x} (frame {then}), {size:#x} bytes as its slot {slot:#x} says now, lies over the copy to {at:#x}, {bytes:#x} bytes, of frame {f}"
+                    ));
+                }
+                self.dests.insert(to, (size, then));
+            }
+            self.dests.retain(|_, d| d.1 + LATELY >= frame);
+            if frame >= self.summary + 300 {
+                self.summary = frame;
+                let [looked, over, unknown, unasked] = std::mem::take(&mut self.counts);
+                tracing::info!(
+                    frame,
+                    looked,
+                    over,
+                    unknown,
+                    unasked,
+                    "bvh trace: copies to a place of a structure's size since the last line: looked at, lying over another copied in the last 30 frames (the title took a stale size), whose size never landed or is no size, whose size was never seen asked"
+                );
+            }
         }
 
         pub(super) fn dispatch(
@@ -1507,7 +1840,14 @@ mod trace {
                 && [from, to].iter().all(|&a| a >= 1 << 32 && crate::shadow::in_buffer(a, 1).is_none())
             {
                 let known = self.sizes.get(&from).copied();
-                self.say(format!("frame {frame} list {list:x}: copies {from:#x} to {to:#x} constants {:x?}, its size was {known:x?}", &constants[..constants.len().min(4)]));
+                let ticket = self.tickets.get(&from).map(|t| (t.0, super::sizes::landed(t.2)));
+                self.say(format!(
+                    "frame {frame} list {list:x}: copies {from:#x} to {to:#x} constants {:x?}, its size was {known:x?}, asked in frame and landed {ticket:?}",
+                    &constants[..constants.len().min(4)]
+                ));
+                if self.copies.len() < 4096 {
+                    self.copies.push((frame, from, to));
+                }
             }
         }
     }

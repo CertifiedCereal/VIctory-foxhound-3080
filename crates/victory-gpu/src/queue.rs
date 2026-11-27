@@ -448,6 +448,15 @@ pub(crate) fn before_sync() {
     }
 }
 
+/// Every submission the title made before its last present has been sent
+/// ([`behind`]; without the line they are sent at the call).
+#[cfg(windows)]
+pub(crate) fn sent_through_present() {
+    if behind::on() {
+        behind::sent_through_present();
+    }
+}
+
 /// Whether submissions go into the line of a thread of ours ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn line_on() -> bool {
@@ -957,6 +966,13 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // Without the line the frame's submissions were sent by now (what queues
+    // held was run above).
+    #[cfg(windows)]
+    if !behind::on() {
+        crate::memory::present_sent(frame);
+        crate::memory::at_present(frame);
+    }
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -1041,6 +1057,9 @@ extern "system" fn present(
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
         );
+        // The sizes the structure builder was asked for this frame are in
+        // title memory before the title goes on (`VICTORY_BVH_SIZES_WAIT`).
+        crate::memory::at_present(frame);
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
