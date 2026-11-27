@@ -2450,6 +2450,27 @@ fn rehash_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
 }
 
+/// The most 64 KiB pieces between two runs of pieces to hash again that are
+/// still hashed as one run (`VICTORY_CARD_REHASH_GAP=<n>`, 0 to 64; 0, the
+/// default: only runs that touch are joined, as before). With
+/// `VICTORY_CARD_REHASH_RUNS=1` (or our own sends) a pass takes the time of
+/// one piece however many pieces it has, so a few unchanged pieces hashed
+/// again inside one pass cost nothing next to a pass of their own: fx99 had
+/// 180 hash passes over 305 pieces a frame. A piece hashed again that need
+/// not be costs at most a fetch that finds nothing (see [`rehash_runs`]).
+/// From ad3lre/victory-nvidia-8gb b6552d5e (`joined_piece_runs_within`,
+/// default 4 there and in Dolberthi/neptune-dolberth-nvidia-8gb).
+fn rehash_gap() -> u32 {
+    static GAP: OnceLock<u32> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let gap = std::env::var("VICTORY_CARD_REHASH_GAP").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(64);
+        if gap > 0 {
+            tracing::info!(gap, "hash passes after ranges were sent up join runs up to this many pieces apart (VICTORY_CARD_REHASH_GAP)");
+        }
+        gap
+    })
+}
+
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
@@ -4826,8 +4847,9 @@ impl Host {
                             }
                             runs
                         };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // The same pieces in fewer passes (`rehash_runs`),
+                        // and runs a few pieces apart as one (`rehash_gap`).
+                        let runs = if joins { crate::shadow::joined_piece_runs_within(runs, rehash_gap()) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {

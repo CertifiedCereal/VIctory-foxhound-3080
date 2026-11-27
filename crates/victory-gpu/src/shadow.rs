@@ -830,12 +830,19 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// and no other piece is. Ranges sent up lie close together (514 a frame
 /// for 87 MB in run 102), and each had a pass of its own over its pieces,
 /// so a piece that held several ranges was hashed once for each.
-pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
+pub(crate) fn joined_piece_runs(runs: Vec<CardSpan>) -> Vec<CardSpan> {
+    joined_piece_runs_within(runs, 0)
+}
+
+/// [`joined_piece_runs`], also joining runs at most `gap` pieces apart: the
+/// pieces between them are hashed too (`crate::host` `rehash_gap`). From
+/// ad3lre/victory-nvidia-8gb b6552d5e.
+pub(crate) fn joined_piece_runs_within(mut runs: Vec<CardSpan>, gap: u32) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
     let mut out: Vec<CardSpan> = Vec::new();
     for run in runs {
         match out.last_mut() {
-            Some(last) if run.first <= last.first + last.pieces => {
+            Some(last) if run.first <= last.first.saturating_add(last.pieces).saturating_add(gap) => {
                 last.pieces = last.pieces.max(run.first + run.pieces - last.first);
                 last.to = last.to.max(run.to);
             }
@@ -888,7 +895,7 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs, joined_piece_runs_within};
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -910,6 +917,18 @@ mod card_tests {
         assert_eq!(joined.iter().map(|r| (r.first, r.pieces)).collect::<Vec<_>>(), [(3, 5), (9, 1), (40, 3), (100, 1)]);
         assert!(joined.iter().all(|r| r.skew == 7));
         assert!(joined_piece_runs(Vec::new()).is_empty());
+    }
+
+    /// With a gap, runs that many pieces apart become one, holding the
+    /// pieces between them too; runs farther apart stay apart.
+    #[test]
+    fn piece_runs_join_across_small_gaps() {
+        let run = |first: u32, pieces: u32| CardSpan { from: first * 65536, to: (first + pieces) * 65536, first, pieces, skew: 0 };
+        let runs = vec![run(3, 5), run(9, 1), run(14, 2), run(40, 1)];
+        let spans = |gap| joined_piece_runs_within(runs.clone(), gap).iter().map(|r| (r.first, r.pieces)).collect::<Vec<_>>();
+        assert_eq!(spans(0), [(3, 5), (9, 1), (14, 2), (40, 1)]);
+        assert_eq!(spans(1), [(3, 7), (14, 2), (40, 1)]);
+        assert_eq!(spans(4), [(3, 13), (40, 1)]);
     }
 
     /// The offsets the compare's shader takes for a piece (`CARD_COMPARE`
