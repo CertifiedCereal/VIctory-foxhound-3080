@@ -43,6 +43,11 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# BC1-7 block decoding for texture dumps (MIT, pure Rust port of bcdec).
+bcdec_rs = "0.2.1"
+# Intel's ISPC texture compressor with prebuilt kernels (MIT/Apache-2.0): BC1/3/4/5/7
+# encoding for texture replacements.
+intel_tex_2 = "0.5.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

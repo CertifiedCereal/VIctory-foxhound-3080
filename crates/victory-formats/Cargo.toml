@@ -7,5 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+bcdec_rs.workspace = true
+intel_tex_2.workspace = true
+zlib-rs.workspace = true
+
 [lints]
 workspace = true
