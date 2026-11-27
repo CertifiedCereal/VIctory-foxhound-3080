@@ -85,6 +85,11 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_SCC_WAVE",
             "VICTORY_LANE_SPLIT",
+            // The float forms (`victory_shader::emit::float_shortcuts`,
+            // `legacy_mul_mode`, `host_float`).
+            "VICTORY_FLOAT_SHORTCUTS",
+            "VICTORY_LEGACY_MUL",
+            "VICTORY_HOST_FLOAT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -2058,6 +2058,116 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+/// `VICTORY_FLOAT_SHORTCUTS`: the shorter forms give the very bits the
+/// spelled-out ones give (sign of zero, infinities and NaN included), on the
+/// card and on WARP; forms they do not touch are written alike.
+#[test]
+fn float_shortcuts_give_the_same_bits() {
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    const ZERO: u16 = 128;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let sat = |dst: u8, x: u16| vop3_mod(0x110, dst, x, x, 0, 0, 0, 0, true);
+    let cat = |parts: &[[u32; 2]]| parts.concat();
+    // (name, body, whether the switch changes what is written)
+    let bodies: [(&str, Vec<u32>, bool); 11] = [
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), true),
+        ("mul_legacy by -1", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), false),
+        ("mul_legacy by 0", vop3(0x107, 0, ZERO, a, 0).to_vec(), false),
+        ("mad_legacy by 1", vop3(0x140, 0, a, ONE, c).to_vec(), false),
+        ("mul_legacy of two saturated", cat(&[sat(5, a), sat(6, b), vop3(0x107, 0, vgpr(5), vgpr(6), 0)]), false),
+        ("max with 1", vop3(0x110, 0, a, ONE, 0).to_vec(), true),
+        ("min with -1", vop3(0x10F, 0, MINUS_ONE, a, 0).to_vec(), true),
+        ("max3 with 1", vop3(0x154, 0, a, ONE, b).to_vec(), true),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false),
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), false),
+        ("max with 0", vop3(0x110, 0, a, ZERO, 0).to_vec(), false),
+    ];
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    for (name, body, changed) in bodies {
+        let mut got: Vec<Vec<(String, u32)>> = Vec::new();
+        let mut written = Vec::new();
+        for on in [false, true] {
+            lower::TEST_SHORTCUTS.set(Some(on));
+            let shader = build_valu_cs(&body);
+            lower::TEST_SHORTCUTS.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases(&shader, &cases, |backend, _, _, r| all.push((backend.to_string(), r)));
+            got.push(all);
+        }
+        if changed {
+            // (Not shorter in bytes for certain: an FMad brings its declaration.)
+            assert_ne!(written[0], written[1], "{name}: written alike");
+        } else {
+            assert_eq!(written[0], written[1], "{name}: written otherwise");
+        }
+        assert_eq!(got[0].len(), got[1].len(), "{name}");
+        for (n, ((on, was), (_, is))) in got[0].iter().zip(&got[1]).enumerate() {
+            let case = cases[n % cases.len()].map(f32::from_bits);
+            let nans = f32::from_bits(*was).is_nan() && f32::from_bits(*is).is_nan();
+            assert!(was == is || nans, "{name} on {on} of {case:?}: {was:#x}, now {is:#x}");
+        }
+    }
+}
+
+/// `VICTORY_HOST_FLOAT=7`: [`super::rdna`]'s forms of max, min, med3 and the
+/// legacy products, written on a host that is not RDNA, give on the card (and
+/// WARP) what the spelled-out ones give, but for the sign of a zero.
+#[test]
+fn host_float_forms_differ_only_in_the_sign_of_zero() {
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let sat = |dst: u8, x: u16| vop3_mod(0x110, dst, x, x, 0, 0, 0, 0, true);
+    let bodies: [(&str, Vec<u32>); 9] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec()),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec()),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec()),
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec()),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec()),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec()),
+        ("mul_legacy by -1", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec()),
+        ("mul_legacy of two saturated", [sat(5, a), sat(6, b), vop3(0x107, 0, vgpr(5), vgpr(6), 0)].concat()),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec()),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let bits = super::rdna::MAX_MIN | super::rdna::LEGACY | super::rdna::MED3;
+    for (name, body) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        for rdna in [0, bits] {
+            lower::TEST_RDNA.set(Some(rdna));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            let mut all = Vec::new();
+            run_cases(&shader, &cases, |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        for (n, (&was, &is)) in got[0].iter().zip(&got[1]).enumerate() {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
+            let case = cases[n % cases.len()].map(f32::from_bits);
+            assert!(same, "{name} of {case:?}: {x} ({was:#x}), now {y} ({is:#x})");
+        }
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

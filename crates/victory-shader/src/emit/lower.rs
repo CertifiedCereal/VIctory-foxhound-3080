@@ -1494,6 +1494,8 @@ pub fn set_host_rdna(on: bool) {
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`super::float_shortcuts`], for its thread only.
+    pub(super) static TEST_SHORTCUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The bits of [`super::rdna`] that count on this host.
@@ -1502,7 +1504,11 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        super::host_float()
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -4154,6 +4160,12 @@ impl<'a> Lower<'a> {
         if host_rdna() & super::rdna::MAX_MIN != 0 {
             return r;
         }
+        // A constant whose magnitude is not 0 (a NaN included) is never one
+        // of two zeros: the host's FMax or FMin is the hardware's.
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+        if super::float_shortcuts() && (not_zero(self, a) || not_zero(self, b)) {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -4380,6 +4392,20 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if super::legacy_mul_mode() == super::LegacyMul::Plain {
+            // Not the console's for 0 times an infinity or NaN (measuring).
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        if super::float_shortcuts() {
+            // Exact for every input (`emit::float_shortcuts`).
+            let (ka, kb) = (self.s.m.float_k(a), self.s.m.float_k(b));
+            if ka == Some(0.0) || kb == Some(0.0) {
+                return self.s.m.f32(0);
+            }
+            if self.s.m.same_value(a, b) {
+                return self.s.m.bin(c, Bin::Mul, a, a);
+            }
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
