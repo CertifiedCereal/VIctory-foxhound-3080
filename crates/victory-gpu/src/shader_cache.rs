@@ -90,6 +90,7 @@ fn build() -> [u8; 32] {
             "VICTORY_FLOAT_SHORTCUTS",
             "VICTORY_LEGACY_MUL",
             "VICTORY_HOST_FLOAT",
+            "VICTORY_SLOT_STAMPS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

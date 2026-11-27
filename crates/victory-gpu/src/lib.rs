@@ -83,6 +83,8 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod stamps;
 pub mod signature;
 mod story;
 #[cfg(windows)]

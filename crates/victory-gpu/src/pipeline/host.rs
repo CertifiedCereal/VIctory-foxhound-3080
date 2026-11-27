@@ -463,6 +463,8 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // The root parameter of the slot stamps, once a stage has them.
+        let mut stamps_param: Option<u32> = None;
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -506,6 +508,32 @@ impl HostPipeline {
             ] {
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                    // Ours: the slot stamps (`crate::stamps`), one root UAV
+                    // every stage of the pipeline shares (two dwords of the
+                    // root signature's 64, not two per stage).
+                    if uav && slot == victory_shader::emit::SLOT_STAMPS {
+                        let param = match stamps_param {
+                            Some(param) => param,
+                            None => {
+                                let param = params.len() as u32;
+                                params.push(D3D12_ROOT_PARAMETER1 {
+                                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                            ShaderRegister: u32::from(slot),
+                                            RegisterSpace: ROOT_CBV_SPACE,
+                                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                        },
+                                    },
+                                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                                });
+                                stamps_param = Some(param);
+                                param
+                            }
+                        };
+                        out.push((slot, param));
+                        continue;
+                    }
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
