@@ -1170,17 +1170,43 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
+            // A glyph cache's copy (`crate::texture::glyphs`), if watched.
+            let glyph = if crate::texture::glyphs::on() {
+                glyph_update(dst, to, &src.footprint, x, y, source_box)
+            } else {
+                None
+            };
             let buffer = match list.place_source(data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
+                Some(buffer) => {
+                    if glyph.is_some() {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::warn!("a glyph-cache copy from memory shaders wrote is not logged or replaced");
+                        });
+                    }
+                    buffer
+                }
                 None => {
                     let Some((buffer, staging)) = list.upload(host, bytes) else {
                         return;
                     };
-                    // The list owns this mapped D3D12 upload buffer. Wine can
-                    // report its address as MEM_FREE, so use the host-upload
-                    // path.
-                    list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
+                    if let Some(update) = glyph {
+                        // Filled by a step of ours (never by the card), which
+                        // then logs the tile and may replace its texels.
+                        let (at, from_title, len) = (staging as usize, data as usize, bytes as usize);
+                        list.defer_host_read(from_title, len, move || {
+                            crate::host::copy_mapped(at as *mut u8, from_title as *const u8, len, false);
+                            // SAFETY: the list's upload buffer, alive until the list is reset.
+                            let filled = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) };
+                            crate::texture::glyphs::filled(filled, &update);
+                        });
+                    } else {
+                        // The list owns this mapped D3D12 upload buffer. Wine can
+                        // report its address as MEM_FREE, so use the host-upload
+                        // path.
+                        list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
+                    }
                     buffer
                 }
             };
@@ -1302,6 +1328,47 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// A buffer-to-texture copy into a glyph cache (`crate::texture::glyphs`):
+/// where its texels land and where they lie in the copy's source bytes.
+#[cfg(windows)]
+fn glyph_update(
+    dst: CopyLocation,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    source: &crate::resource::PlacedFootprint,
+    x: u32,
+    y: u32,
+    source_box: *const [u32; 6],
+) -> Option<crate::texture::glyphs::Update> {
+    const SUBRESOURCE: u32 = 0;
+    // Level 0 only (subresource 0 of a one-level texture or array).
+    if dst.kind != SUBRESOURCE || dst.footprint.offset as u32 != 0 {
+        return None;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { to.GetDesc() };
+    let format = d.Format.0 as u32;
+    if !crate::texture::glyphs::watched(d.Width, d.Height, format) {
+        return None;
+    }
+    let (source_format, width, height, pitch) = source.shape();
+    if !(60..=65).contains(&source_format) {
+        return None;
+    }
+    // SAFETY: the title's box, or null.
+    let [left, top, _, right, bottom, _] = unsafe { source_box.as_ref() }.copied().unwrap_or([0, 0, 0, width, height, 1]);
+    (right > left && bottom > top && right <= width && bottom <= height).then_some(crate::texture::glyphs::Update {
+        texture: dst.resource as usize,
+        size: (d.Width as u32, d.Height),
+        format,
+        x,
+        y,
+        w: right - left,
+        h: bottom - top,
+        at: top as usize * pitch as usize + left as usize,
+        pitch: pitch as usize,
+    })
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]

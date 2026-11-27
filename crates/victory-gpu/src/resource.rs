@@ -755,6 +755,11 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Format, width, height and row pitch.
+    pub(crate) fn shape(&self) -> (u32, u32, u32, u32) {
+        (self.format, self.width, self.height, self.row_pitch)
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;

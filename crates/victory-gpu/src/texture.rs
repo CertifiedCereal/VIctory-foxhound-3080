@@ -36,6 +36,10 @@ macro_rules! once {
 /// `VICTORY_TEXTURE_REPLACE`; off).
 mod pack;
 
+/// Glyph-cache tiles copied into single-channel textures, logged and
+/// replaced (`VICTORY_GLYPH_LOG`, `VICTORY_GLYPH_REPLACE`; off).
+pub(crate) mod glyphs;
+
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {

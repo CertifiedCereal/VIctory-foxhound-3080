@@ -54,12 +54,12 @@ pub(crate) fn content_hash(level0: &[u8], width: u32, height: u32, format: u32) 
 }
 
 /// The hash as file names carry it.
-fn hex(hash: u64) -> String {
+pub(super) fn hex(hash: u64) -> String {
     format!("{hash:016x}")
 }
 
 /// The hash a file name starts with (16 hex digits, then `.` or `_`).
-fn hash_of(name: &str) -> Option<u64> {
+pub(super) fn hash_of(name: &str) -> Option<u64> {
     let digits = name.get(..16)?;
     let rest = &name[16..];
     if !(rest.starts_with('.') || rest.starts_with('_')) {
