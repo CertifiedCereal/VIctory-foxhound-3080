@@ -152,6 +152,21 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// A host pad with the scripted keys (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`)
+/// pressed on it by the stand-in pad's table: buttons, and sticks and
+/// triggers where the keys push further. Real keys are not scripted keys.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn with_scripted(pad: PadState, scripted: &[u8]) -> PadState {
+    if scripted.is_empty() {
+        return pad;
+    }
+    let keys: Vec<KeyState> = scripted
+        .iter()
+        .map(|&virtual_key| KeyState { virtual_key, ..Default::default() })
+        .collect();
+    merged(pad, fallback(&keys))
+}
+
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -1230,18 +1245,15 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
-            #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
-            // The scripted keys (`VICTORY_KEYS`) also press the first
-            // pad's buttons, by the stand-in pad's table: with a real pad
-            // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
+            let pad = convert(&state.Gamepad);
+            // The scripted keys (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`) also
+            // drive the first pad, by the stand-in pad's table: its buttons,
+            // and its sticks and triggers where they push further. With a
+            // real pad connected and `VICTORY_ONE_PAD=0` the stand-in is not
+            // there, and a title that listens to the pad (the start screen,
+            // walking) saw nothing (only buttons were pressed until 2026-11-27).
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
-                }
+                return Some(super::with_scripted(pad, &scripted()));
             }
             Some(pad)
         }
@@ -1329,6 +1341,15 @@ mod host {
                 down.push(vk);
             }
         }
+        // Each change of the keys held, logged: proof of what the pads were
+        // given and when (a scripted walk that did not walk, fx104-ram2).
+        static LAST: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != down {
+            let held: Vec<char> = down.iter().map(|&vk| char::from(vk)).collect();
+            tracing::info!(keys = ?held, "scripted keys held");
+            last.clone_from(&down);
+        }
         down
     }
 
@@ -1393,7 +1414,11 @@ mod host {
                     let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
                     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
                         match live_line(line, read) {
-                            Some(key) => keys.push(key),
+                            Some(key) => {
+                                // A line or so a key: proof the keys arrived.
+                                tracing::info!(line, "VICTORY_KEYS_FILE: key");
+                                keys.push(key);
+                            }
                             None => tracing::warn!(line, "VICTORY_KEYS_FILE: not a key line"),
                         }
                     }
@@ -1700,6 +1725,25 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn scripted_keys_drive_a_host_pads_sticks_triggers_and_buttons() {
+        // A real pad at rest (a little drift) and one held hard left.
+        let rest = PadState { left_y: 0.02, right_x: -0.01, ..Default::default() };
+        assert_eq!(with_scripted(rest, &[]), rest);
+        assert_eq!(
+            with_scripted(rest, &[b'W', b'L', b'C', 0x0D]),
+            PadState { buttons: A, left_y: 1.0, right_x: 1.0, right_trigger: 1.0, ..Default::default() }
+        );
+        assert_eq!(with_scripted(rest, &[b'S', b'J', b'Z']).left_y, -1.0);
+        assert_eq!(with_scripted(rest, &[b'S', b'J', b'Z']).right_x, -1.0);
+        assert_eq!(with_scripted(rest, &[b'S', b'J', b'Z']).left_trigger, 1.0);
+        // An axis the keys leave alone keeps the real pad's value; the pad's
+        // own buttons stay pressed.
+        let held = PadState { buttons: B, left_x: -0.9, ..Default::default() };
+        let both = with_scripted(held, &[b'W', b'X']);
+        assert_eq!((both.left_x, both.left_y, both.buttons), (-0.9, 1.0, B | X));
     }
 
     #[test]
