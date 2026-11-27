@@ -10,12 +10,17 @@
 //!   ultraperformance) is the render scale the app patches the title's
 //!   renderer to; the DLSS mode follows the sizes the title then passes.
 //!   `VICTORY_DLSS_PRESET` (default, j, k, l, m) picks the model.
-//! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
+//! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation on our present. The
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
 //!   upscaling submitted before it, with constants made from it, and sends
 //!   the latency markers Frame Generation needs (Reflex on). Needs the line
 //!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
+//!   `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless
+//!   set; no more than the card generates).
+//! - `VICTORY_MFG_UNLOCKER=<path to MFGUnlocker.dll>` (apps\victory\src\run.rs):
+//!   someone else's mod (github.com/dashdogy/MFG-Unlocker) loaded before
+//!   Streamline, which lets DLSS Frame Generation run on RTX 30 and 20 cards.
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
 //!   and NGX's DLLs (default [`DEFAULT_DIR`]).
 //!
@@ -501,6 +506,36 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+/// Loads a mod's DLL into this process for good, logged as `what` (MFG Unlocker:
+/// it wraps NVIDIA's frame generation, so it is loaded before a device is made
+/// or Streamline loaded). Its own folder is searched for what it imports.
+/// `Err`: Windows' error code. (Port of trustno1-coder/VIctory-NVIDIA 0cef07e9.)
+pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+    };
+    let Ok(path) = std::path::absolute(path) else { return Err(0) };
+    let name = wide(&path);
+    // SAFETY: a NUL-terminated path; the module stays loaded for the life of the process.
+    let (module, code) = unsafe {
+        let module = LoadLibraryExW(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        );
+        (module, if module.is_null() { GetLastError() } else { 0 })
+    };
+    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+    if module.is_null() {
+        tracing::warn!(dll = %path.display(), size, code, "{what}: did not load");
+        Err(code)
+    } else {
+        tracing::info!(dll = %path.display(), size, "{what}: loaded");
+        Ok(())
+    }
+}
+
 /// The adapter a device made with no adapter named is on (the first), its
 /// name and LUID.
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
@@ -935,9 +970,10 @@ pub(crate) fn fresh_inputs() -> Option<Inputs> {
     Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms })
 }
 
-/// FSR 3 frame generation: 0 keeps it off on every present (the swap chain is
-/// still FidelityFX's), anything else on (it shows 2 frames for each one
-/// rendered at most): `VICTORY_FRAMEGEN_X`, 2 unless set.
+/// `VICTORY_FRAMEGEN_X`, 2 unless set: 0 keeps frame generation off on every
+/// present (the swap chain is still Streamline's or FidelityFX's proxy); else
+/// the frames shown for each one rendered, 2 to 6 (DLSS Frame Generation: no
+/// more than the card generates; FSR 3: 2 at most).
 fn framegen_wanted() -> u32 {
     static TIMES: OnceLock<u32> = OnceLock::new();
     *TIMES.get_or_init(|| {
@@ -1536,8 +1572,30 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         false
     };
+    // `VICTORY_FRAMEGEN_X`: 0 keeps it off on every present (the swap chain is still
+    // Streamline's proxy); 2..6 the frames shown for each one rendered.
+    let wanted = framegen_wanted();
+    let on = on && wanted != 0;
     if on != calls.framegen_on {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+        // No more generated frames than this card and driver give (the state says: 1 on an RTX
+        // 40, 3 or 5 on an RTX 50; on an RTX 30 or 20 what MFG Unlocker, if loaded, reports).
+        // (Port of trustno1-coder/VIctory-NVIDIA 0cef07e9's multi-frame choice.)
+        let mut generated = wanted.max(2) - 1;
+        if on
+            && generated > 1
+            && let Some(get_state) = functions.dlssg_get_state
+        {
+            let mut state = abi::DlssgState::default();
+            // SAFETY: a structure to fill, no options.
+            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+            if generated > most {
+                tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
+                generated = most;
+            }
+        }
+        options.num_frames_to_generate = generated;
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = 2;
         options.color_width = planes.size[0];
@@ -1545,8 +1603,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, code, result = abi::result_name(code), "DLSS Frame Generation switched");
-        if code == 0 {
+        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
+        // past its budget (trustno1's finding); asking again at every present showed nothing.
+        if code == 39 {
+            tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly");
+        }
+        if code == 0 || code == 39 {
             calls.framegen_on = on;
         }
     }

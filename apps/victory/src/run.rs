@@ -67,6 +67,31 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
+/// `VICTORY_MFG_UNLOCKER=<path to MFGUnlocker.dll>`: MFG Unlocker (someone else's MIT mod,
+/// github.com/dashdogy/MFG-Unlocker), which lets NVIDIA's DLSS Frame Generation run on RTX 30
+/// and 20 cards, loaded under its own name into this process before Streamline or a device is
+/// made (as trustno1-coder/VIctory-NVIDIA 0cef07e9 does; this fork downloads nothing). Unset,
+/// empty or 0: not loaded. It writes its log, settings and status files (`RTXMFG-*`,
+/// `RTX40MFG-UI*.ini`) beside victory.exe; Backspace opens its menu. Frame generation itself
+/// is `VICTORY_FRAMEGEN=1` (with `VICTORY_FRAMEGEN_X`).
+#[cfg(windows)]
+fn load_mfg_unlocker() {
+    let Some(dll) = std::env::var_os("VICTORY_MFG_UNLOCKER").filter(|v| !v.is_empty() && v != "0") else {
+        return;
+    };
+    let dll = std::path::PathBuf::from(dll);
+    if !dll.is_file() {
+        println!("VICTORY_MFG_UNLOCKER: no file {}; running without MFG Unlocker", dll.display());
+        return;
+    }
+    if std::env::var("VICTORY_FRAMEGEN").map_or(true, |v| v.trim() != "1") {
+        println!("VICTORY_MFG_UNLOCKER is set without VICTORY_FRAMEGEN=1: it is loaded, with no frame generation to unlock");
+    }
+    if victory_hle::streamline::load_mod("MFG Unlocker (VICTORY_MFG_UNLOCKER)", &dll).is_err() {
+        println!("MFG Unlocker did not load (see the log): DLSS Frame Generation runs only where NVIDIA supports it");
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -85,6 +110,8 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // MFG Unlocker, before Streamline or any device: it wraps NVIDIA's frame generation.
+    load_mfg_unlocker();
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
