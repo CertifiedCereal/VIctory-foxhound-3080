@@ -53,6 +53,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    // (Dolberth's slab heaps drop their spare heaps at 78 % of the budget;
+    // here the slabs follow the same 85 % rule as the blocks.)
+    if let Ok(mut pool) = SLABS.try_lock() {
+        pool.reclaim(tick, limit, true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -85,6 +90,108 @@ pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
+
+/// Bytes of a slab block ([`slab`]): 2 MiB, the small tier of Dolberth's
+/// tiered slab heaps (`placement.rs` v2, Dolberthi/neptune-dolberth-nvidia-8gb
+/// 99b231f, GPL-3.0-or-later). At least 32 small textures fill one, so an
+/// empty or half-used slab block wastes little.
+const SLAB_BLOCK: u64 = 2 << 20;
+
+/// Whether textures whose most detailed level fits in 16 tiles of 4 KiB
+/// ([`small_rule`]) are placed at multiples of 4 KiB in small blocks of
+/// their own while the pool is off (`VICTORY_TEXTURE_SLAB=1`; off by
+/// default). With `VICTORY_TEXTURE_POOL=0` every texture the title fills is
+/// an allocation of its own, and an allocation of its own is 64 KiB at the
+/// least: a 32x32 block-compressed texture of 1 KiB takes 64 KiB of the
+/// card. Its level count and size are untouched (no picture change); only
+/// where it lies changes. Larger textures stay allocations of their own, so
+/// the holes of the 32 MiB blocks (the reason the launchers turn the pool
+/// off) do not come back. With the pool on this does nothing (the pool
+/// already places small textures at 4 KiB, `VICTORY_POOL_SMALL`).
+///
+/// Idea from Dolberth's slab heaps; Dolberth places at 64 KiB multiples
+/// (`ALIGN`), which saves no memory over allocations of their own, so this
+/// takes only the small tier and places it at 4 KiB, with the size rule of
+/// ad3lre/victory-nvidia-8gb a1f6fc88 (Dabagh) before the 4 KiB query.
+pub(crate) fn slab() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !on() && std::env::var_os("VICTORY_TEXTURE_SLAB").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "small textures (top level in 16 tiles of 4 KiB) placed at 4 KiB in 2 MiB slab blocks (VICTORY_TEXTURE_SLAB=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a texture of `d` may be placed at 4 KiB
+/// (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`): its most detailed level
+/// fits in 16 tiles of 4 KiB, the debug layer's rule before error #721.
+/// Asking `GetResourceAllocationInfo` for 4 KiB on anything larger is that
+/// error, and an NVIDIA driver (GTX 1650, nvwgf2umx) access-violated on it
+/// instead of answering `u64::MAX`. Conservative as D3D12MA's
+/// `CanUseSmallAlignment`: one-sample 2D, one layer, no target or depth, a
+/// known 8 to 128-bit element. Ported from ad3lre/victory-nvidia-8gb
+/// a1f6fc88 (`resource::small_placement`, Dabagh, GPL-3.0).
+fn small_rule(d: &D3D12_RESOURCE_DESC) -> bool {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+        || d.SampleDesc.Count != 1
+        || d.DepthOrArraySize != 1
+        || d.Width == 0
+        || d.Height == 0
+    {
+        return false;
+    }
+    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else {
+        return false;
+    };
+    let (mut x, mut y) = (d.Width, u64::from(d.Height));
+    if block > 1 {
+        x = x.div_ceil(block);
+        y = y.div_ceil(block);
+    }
+    // Elements of a 4 KiB tile, by bits an element.
+    let (tile_x, tile_y): (u64, u64) = match bytes * 8 {
+        8 => (64, 64),
+        16 => (64, 32),
+        32 => (32, 32),
+        64 => (32, 16),
+        128 => (16, 16),
+        _ => return false,
+    };
+    x.div_ceil(tile_x).saturating_mul(y.div_ceil(tile_y)) <= 16
+}
+
+/// Diagnostics, with the pool and the slabs off: textures the title fills
+/// made as allocations of their own that [`small_rule`] accepts, their bytes
+/// so, and their bytes at 4 KiB (since the start): what
+/// `VICTORY_TEXTURE_SLAB=1` would save, as near as holes allow.
+#[cfg(feature = "diagnostics")]
+static SMALL_COMMITTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the memory line: [`SMALL_COMMITTED`], then the slab blocks' MiB and
+/// the MiB their textures hold, and the MiB those textures would take as
+/// allocations of their own (since the start).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slab_memory() -> [u64; 6] {
+    [
+        SMALL_COMMITTED[0].load(Ordering::Relaxed),
+        SMALL_COMMITTED[1].load(Ordering::Relaxed) >> 20,
+        SMALL_COMMITTED[2].load(Ordering::Relaxed) >> 20,
+        lock(&SLABS).blocks() as u64 * (SLAB_BLOCK >> 20),
+        HELD_SLAB.load(Ordering::Relaxed) >> 20,
+        SLAB_AS_OWN.load(Ordering::Relaxed) >> 20,
+    ]
+}
+
+/// Diagnostics: bytes the textures placed in slabs would have taken as
+/// allocations of their own (since the start).
+#[cfg(feature = "diagnostics")]
+static SLAB_AS_OWN: AtomicU64 = AtomicU64::new(0);
 
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
@@ -193,6 +300,8 @@ struct Block<B> {
 }
 
 struct Pool<B> {
+    /// Bytes of each of its blocks ([`BLOCK`], or [`SLAB_BLOCK`]).
+    block: u64,
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
@@ -205,7 +314,11 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool::with_block(most, BLOCK)
+    }
+
+    const fn with_block(most: usize, block: u64) -> Pool<B> {
+        Pool { block, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -226,7 +339,7 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { self.block } else { self.block / 2 } {
             return None;
         }
         self.rested(now);
@@ -264,7 +377,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.block)).count();
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
@@ -296,7 +409,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.block), used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -318,7 +431,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(self.block);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -326,8 +439,9 @@ impl<B: Clone> Pool<B> {
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
+            let size = self.block;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(size)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -349,6 +463,8 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// Slab blocks of small textures ([`slab`]).
+static SLABS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_block(SPARE_KEPT, SLAB_BLOCK));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -357,11 +473,14 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
+/// The same of slab blocks.
+static HELD_SLAB: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+        + (lock(&SLABS).blocks() as u64 * SLAB_BLOCK).saturating_sub(HELD_SLAB.load(Ordering::Relaxed))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -418,6 +537,8 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// The piece is of a slab block ([`SLABS`]), not of [`TEXTURES`].
+    slab: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -454,8 +575,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if gone.slab {
+                HELD_SLAB.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                lock(&SLABS).give(gone.piece, now());
+            } else {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                lock(&TEXTURES).give(gone.piece, now());
+            }
         }
         left
     }
@@ -624,9 +750,25 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+/// Private data on a texture cut from a block or a slab ([`give_back_with`]).
+const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was cut from a block or a slab: allocations of their
+/// own have no such key. Asked with the slabs on only, for the aliasing
+/// barrier before a texture's first upload, which is for placed textures
+/// only (an NVIDIA driver read a null placed-heap pointer for an allocation
+/// of its own: ad3lre/victory-nvidia-8gb a1f6fc88, `placed_in_block`).
+pub(crate) fn placed_in_block(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: `size` is ours; no buffer only asks whether the key is set
+    // (a hit writes the size needed).
+    let _ = unsafe { texture.GetPrivateData(&RECLAIM_KEY, &mut size, None) };
+    size != 0
+}
+
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, slab: bool) {
+    const KEY: GUID = RECLAIM_KEY;
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, slab }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -639,8 +781,8 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
-/// A texture of `desc` (no target, depth or unordered access) in a block;
-/// `None`: not pooled, or the host refused.
+/// A texture of `desc` (no target, depth or unordered access) in a block,
+/// or in a slab block ([`slab`]); `None`: not pooled, or the host refused.
 ///
 /// # Safety
 /// `desc` is a valid description.
@@ -649,14 +791,19 @@ pub(crate) unsafe fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: the caller's description.
+    let mut d = unsafe { *desc };
     if !on() {
+        if slab() {
+            return unsafe { slab_texture(device, d, state) };
+        }
+        #[cfg(feature = "diagnostics")]
+        count_small_committed(device, d);
         return None;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
     // each otherwise.
-    // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
     d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
@@ -667,10 +814,77 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    unsafe { place(device, &d, state, info, false) }
+}
+
+/// [`texture`] with the slabs on: a small texture ([`small_rule`]) at a
+/// multiple of 4 KiB in a slab block, anything else `None` (an allocation
+/// of its own, as with the pool off).
+///
+/// # Safety
+/// `d` is a valid description.
+unsafe fn slab_texture(device: &ID3D12Device, mut d: D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+    if !small_rule(&d) {
+        return None;
+    }
+    let small = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    d.Alignment = small;
+    // SAFETY: a plain query, for a description the size rule accepts.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment != small || info.SizeInBytes > SLAB_BLOCK / 2 {
+        return None;
+    }
+    let made = unsafe { place(device, &d, state, info, true) }?;
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut own = d;
+        own.Alignment = 0;
+        // SAFETY: a plain query.
+        let as_own = unsafe { device.GetResourceAllocationInfo(0, &[own]) }.SizeInBytes;
+        if as_own != u64::MAX {
+            SLAB_AS_OWN.fetch_add(as_own, Ordering::Relaxed);
+        }
+    }
+    Some(made)
+}
+
+/// Diagnostics with the pool and the slabs off: counts a texture that the
+/// slabs would take ([`SMALL_COMMITTED`]).
+#[cfg(feature = "diagnostics")]
+fn count_small_committed(device: &ID3D12Device, mut d: D3D12_RESOURCE_DESC) {
+    if !small_rule(&d) {
+        return;
+    }
+    d.Alignment = 0;
+    // SAFETY: plain queries, the 4 KiB one for a description the size rule accepts.
+    let own = unsafe { device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes;
+    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    let tight = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    if own == u64::MAX || tight.SizeInBytes == u64::MAX || tight.Alignment != d.Alignment {
+        return;
+    }
+    SMALL_COMMITTED[0].fetch_add(1, Ordering::Relaxed);
+    SMALL_COMMITTED[1].fetch_add(own, Ordering::Relaxed);
+    SMALL_COMMITTED[2].fetch_add(tight.SizeInBytes, Ordering::Relaxed);
+}
+
+/// A texture of `d` placed in a block of [`TEXTURES`] (or of [`SLABS`],
+/// `slab`) with `info`'s size and alignment.
+///
+/// # Safety
+/// `d` is a valid description.
+unsafe fn place(
+    device: &ID3D12Device,
+    d: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    info: D3D12_RESOURCE_ALLOCATION_INFO,
+    slab: bool,
+) -> Option<ID3D12Resource> {
+    let (pool, block_bytes, held) = if slab { (&SLABS, SLAB_BLOCK, &HELD_SLAB) } else { (&TEXTURES, BLOCK, &HELD) };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_bytes,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -679,37 +893,43 @@ pub(crate) unsafe fn texture(
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+            tracing::warn!(error = %e, slab, "no block of texture memory");
         }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
         {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
+            tracing::warn!(error = %e, slab, "a block of texture memory is not resident");
             return None;
+        }
+        if let Some(h) = &heap
+            && slab
+        {
+            crate::host::name(h, || "slab of small textures (2 MiB)".into());
         }
         heap
     })?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            held.fetch_add(piece.len, Ordering::Relaxed);
+            give_back_with(&made, piece, slab);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
-                crate::book::made(&made, || "a texture in a block".into());
+                crate::book::made(&made, || if slab { "a texture in a slab".into() } else { "a texture in a block".into() });
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_bytes);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
-                        "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
+                        "; piece {:#x}+{:#x} of {} {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
                         piece.start,
                         piece.len,
+                        if slab { "slab" } else { "block" },
                         piece.block,
                         heap.as_raw() as usize,
                         now().saturating_sub(since) as f64 / 1e3,
@@ -720,7 +940,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool).give(piece, now());
             None
         }
     }
@@ -729,6 +949,58 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn desc(width: u64, height: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn four_kilobyte_placement_only_when_the_top_level_fits_in_sixteen_tiles() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+        assert!(small_rule(&desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(small_rule(&desc(128, 128, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(!small_rule(&desc(129, 128, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(!small_rule(&desc(1024, 1024, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        // BC7: 16 bytes a 4x4 block, 16x16 blocks a tile: 256x256 is 16 tiles.
+        assert!(small_rule(&desc(256, 256, DXGI_FORMAT_BC7_UNORM)));
+        assert!(!small_rule(&desc(512, 256, DXGI_FORMAT_BC7_UNORM)));
+        // BC1: 8 bytes a block, 32x16 blocks a tile.
+        assert!(small_rule(&desc(512, 256, DXGI_FORMAT_BC1_UNORM)));
+        let mut target = desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+        target.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!small_rule(&target), "targets stay at 64 KiB");
+        let mut array = desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+        array.DepthOrArraySize = 6;
+        assert!(!small_rule(&array), "arrays stay at 64 KiB");
+    }
+
+    #[test]
+    fn slab_blocks_take_small_pieces_and_refuse_large_ones() {
+        let mut pool: Pool<u32> = Pool::with_block(SPARE, SLAB_BLOCK);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        // 4 KiB textures: 512 fit one block.
+        for _ in 0..512 {
+            assert!(pool.take(4096, 4096, 0, make).is_some());
+        }
+        assert_eq!(pool.blocks(), 1);
+        assert!(pool.take(4096, 4096, 0, make).is_some());
+        assert_eq!(pool.blocks(), 2);
+        // More than half a slab block is never cut from one.
+        assert!(pool.take(SLAB_BLOCK / 2 + 4096, 4096, 0, make).is_none());
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
