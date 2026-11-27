@@ -212,6 +212,12 @@ pub(crate) struct HostHeap {
     textures: Mutex<TextureQueue>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
+    /// The title texture (its address) whose host copy the pass over
+    /// textures picked by index last made each slot show
+    /// ([`HostHeap::texture_slot_served`]): where the slots of a host copy
+    /// given up for room are found ([`HostHeap::give_up_idle`]). A hint,
+    /// checked against what the slot holds before anything is done.
+    served: Mutex<std::collections::HashMap<u32, usize>>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -1183,6 +1189,11 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// Slots whose host copy was given up to make room for textures waiting
+    /// for it ([`TextureQueue::give_up`]), each with the write of the entry
+    /// that brings it back: held until the card has room, and then served
+    /// after every other slot due.
+    given_up: std::collections::BTreeMap<u32, u64>,
     /// What `slots` holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
     marks: std::sync::Arc<QueueMarks>,
@@ -1194,14 +1205,20 @@ impl TextureQueue {
         TextureQueue { marks, ..Default::default() }
     }
 
-    /// Slot `index` holds `waiting` now.
+    /// Slot `index` holds `waiting` now (a new write: not a given-up one).
     fn put(&mut self, index: u32, waiting: Waiting) {
         self.marks.set(index, waiting.write);
         self.slots.insert(index, waiting);
+        if !self.given_up.is_empty() {
+            self.given_up.remove(&index);
+        }
     }
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
+        if !self.given_up.is_empty() {
+            self.given_up.remove(&index);
+        }
         let was = self.slots.remove(&index).is_some();
         if was {
             self.marks.set(index, 0);
@@ -1252,7 +1269,14 @@ impl TextureQueue {
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
+        let any_given_up = !self.given_up.is_empty();
         for (&index, w) in &self.slots {
+            // Given up for room ([`TextureQueue::give_up`]): after all others.
+            if any_given_up && w.due <= frame && self.given_up.get(&index) == Some(&w.write) {
+                c[1] += 1;
+                due.last.push((w.written, index, w.write));
+                continue;
+            }
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
                 c[3] += 1;
@@ -1307,6 +1331,9 @@ pub(crate) enum Told {
 struct Due {
     again: Vec<(u64, u32, u64, Option<Checked>)>,
     fresh: Vec<(u64, u32, u64)>,
+    /// Slots whose host copy was given up for room
+    /// ([`TextureQueue::give_up`]): served after all the others.
+    last: Vec<(u64, u32, u64)>,
 }
 
 impl Due {
@@ -1319,7 +1346,7 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due { mut again, mut fresh } = self;
+        let Due { mut again, mut fresh, mut last } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
@@ -1333,6 +1360,11 @@ impl Due {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
             }
+        }
+        // The given-up ones last, the latest given up first.
+        if order.len() < max && !last.is_empty() {
+            last.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            order.extend(last.iter().take(max - order.len()).map(|&(_, index, write)| (index, write)));
         }
         order.truncate(max);
         known.resize(order.len(), None);
@@ -1350,6 +1382,10 @@ impl TextureQueue {
     fn reschedule(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
         if self.held.get(&index) == Some(&write) {
             self.held.remove(&index);
+        }
+        // Made again: an entry like any other from here on.
+        if self.given_up.get(&index) == Some(&write) {
+            self.given_up.remove(&index);
         }
         self.same(index, write)
     }
@@ -1380,11 +1416,52 @@ impl TextureQueue {
     /// reached: the ones whose host copy exists and only wants bringing up
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
+    ///
+    /// A slot given up for room ([`TextureQueue::give_up`]) is not due
+    /// again by the frames: only room brings it back, so it never stands
+    /// among the slots that wait for room and make it.
     fn hold(&mut self, index: u32, write: u64, due: u64) {
+        let given_up = self.given_up.get(&index) == Some(&write);
         if let Some(w) = self.same(index, write) {
-            w.due = w.due.max(due);
+            w.due = if given_up { u64::MAX } else { w.due.max(due) };
             self.held.insert(index, write);
         }
+    }
+
+    /// The host copy title slot `index` showed was given up to make room
+    /// for textures that wait for it, and the host slot shows a stand-in
+    /// now: the slot comes back as a slot written in `frame`, held until
+    /// the card has room again ([`TextureQueue::room`]) and then served
+    /// after every other slot due ([`Due::ordered`]). An entry the queue
+    /// holds for it that will make the slot when it is served (written, or
+    /// made due by its memory, and not uploaded yet) stays as it is; one
+    /// that would only look at the memory again (uploaded whole or in
+    /// part, [`TextureQueue::recheck`], [`TextureQueue::partly`]) would
+    /// never make the slot again, and is replaced. Whether it was.
+    fn give_up(&mut self, index: u32, frame: u64) -> bool {
+        if self.slots.get(&index).is_some_and(|w| w.checked.2 == 0 && w.mapped == 0) {
+            return false;
+        }
+        self.writes += 1;
+        let write = self.writes;
+        self.put(index, Waiting { due: u64::MAX, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.held.insert(index, write);
+        self.given_up.insert(index, write);
+        true
+    }
+
+    /// Slots held back for room now ([`TextureQueue::hold`]), and of the
+    /// slots given up for room those that wait to be shown again.
+    fn waiting_for_room(&self) -> (u64, u64) {
+        let mut held = 0;
+        for (index, write) in &self.held {
+            if self.slots.get(index).is_some_and(|w| w.write == *write) && self.given_up.get(index) != Some(write) {
+                held += 1;
+            }
+        }
+        let given_up =
+            self.given_up.iter().filter(|&(index, write)| self.slots.get(index).is_some_and(|w| w.write == *write)).count();
+        (held, given_up as u64)
     }
 
     /// The card has room again at `frame`: the slots held back for lack of
@@ -2090,6 +2167,7 @@ impl HostHeap {
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
             marks,
+            served: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2456,6 +2534,114 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.queue(super::queue_site::TELL).hold(index, write, due);
+    }
+
+    /// The pass over textures picked by index made title slot `index` show
+    /// the host copy of title texture `texture` (its address): noted for
+    /// [`HostHeap::give_up_idle`].
+    pub(crate) fn texture_slot_served(&self, index: u32, texture: usize) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        self.served.lock().unwrap_or_else(|e| e.into_inner()).insert(index, texture);
+    }
+
+    /// See [`TextureQueue::waiting_for_room`].
+    pub(crate) fn texture_slots_waiting_for_room(&self) -> (u64, u64) {
+        self.queue(super::queue_site::OTHER).waiting_for_room()
+    }
+
+    /// Makes room for the textures picked by index that wait for it: of the
+    /// host copies in `idle` (`crate::resource::idle_held_copies`: nothing
+    /// asked for them lately, the longest idle first), those whose every
+    /// holder is a slot of this heap the pass made to show it
+    /// ([`HostHeap::texture_slot_served`]) stop being shown, until about
+    /// `budget` bytes of them: each such host slot shows the neutral
+    /// stand-in (a null view where there is none of its kind), and the
+    /// title slot comes back to the queue behind all the others
+    /// ([`TextureQueue::give_up`]), so the next look at it with room on the
+    /// card makes the host copy anew and uploads it. A host copy something
+    /// else holds too (a slot of another heap, a slot a draw made, a list)
+    /// is passed over. Returns the title textures given up so (their host
+    /// copies are now held by nothing but their title texture, for
+    /// `crate::resource::let_go_given_up`), the slots made stand-ins, and
+    /// the copies passed over.
+    pub(crate) fn give_up_idle(
+        &self,
+        idle: &[crate::resource::IdleCopy],
+        budget: u64,
+        frame: u64,
+    ) -> (Vec<crate::resource::IdleCopy>, u64, u64) {
+        use windows::core::Interface;
+        if self.sampler || idle.is_empty() || budget == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        let wanted: std::collections::HashSet<usize> = idle.iter().map(|c| c.texture).collect();
+        let mut by_texture: std::collections::HashMap<usize, Vec<u32>> = std::collections::HashMap::new();
+        {
+            let served = self.served.lock().unwrap_or_else(|e| e.into_inner());
+            for (&slot, &texture) in served.iter() {
+                if wanted.contains(&texture) {
+                    by_texture.entry(texture).or_default().push(slot);
+                }
+            }
+        }
+        let holds = |slot: u32, host: usize| self.kept_in(slot).is_some_and(|r| r.as_raw() as usize == host);
+        let (mut given, mut slots, mut passed, mut bytes) = (Vec::new(), Vec::new(), 0u64, 0u64);
+        for copy in idle {
+            if bytes >= budget {
+                break;
+            }
+            let holding: Vec<u32> = by_texture
+                .get(&copy.texture)
+                .map(|all| all.iter().copied().filter(|&slot| holds(slot, copy.host)).collect())
+                .unwrap_or_default();
+            // Every holder must be one of these slots, or letting go of the
+            // host copy frees nothing.
+            if holding.is_empty() || holding.len() as u64 != copy.holders {
+                passed += 1;
+                continue;
+            }
+            for slot in holding {
+                let _made = self.made.lock(slot);
+                // Made from something else meanwhile: not ours to change.
+                if !holds(slot, copy.host) {
+                    continue;
+                }
+                let key = self.made.get(slot).unwrap_or(0);
+                let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
+                self.quick_is(slot, 0);
+                self.made.set(slot, 0);
+                let kept = match &view {
+                    Some(view) => neutral_for(view, self.at(slot)),
+                    None => {
+                        null_view(self.at(slot));
+                        None
+                    }
+                };
+                self.put(slot);
+                self.clear_twin(slot);
+                // (The host copy is retired: a running submission may still
+                // read it through this slot.)
+                self.keep(slot, kept);
+                slots.push(slot);
+            }
+            bytes += copy.bytes;
+            given.push(*copy);
+        }
+        if !slots.is_empty() {
+            {
+                let mut served = self.served.lock().unwrap_or_else(|e| e.into_inner());
+                for slot in &slots {
+                    served.remove(slot);
+                }
+            }
+            let mut textures = self.queue(super::queue_site::MADE_DUE);
+            for &slot in &slots {
+                textures.give_up(slot, frame);
+            }
+        }
+        (given, slots.len() as u64, passed)
     }
 
     /// See [`TextureQueue::room`].

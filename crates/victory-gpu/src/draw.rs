@@ -877,6 +877,62 @@ fn full_card_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a pass over textures picked by index that holds slots back for
+/// want of room on the card makes room for them (`VICTORY_TEXTURE_EVICT=0`:
+/// no, as before): once a second at most, the host copies of such
+/// textures that nothing asked for in `VICTORY_TEXTURE_EVICT_IDLE_S`
+/// seconds (20) and 60 frames, the longest idle first, stop being shown
+/// and are let go, about as many bytes as the card is past its line plus
+/// 256 MB, at most `VICTORY_TEXTURE_EVICT_MB` (512) a round
+/// ([`State::make_room`]). Their slots show the neutral stand-in and come
+/// back to the queue behind every other slot, so they are made and
+/// uploaded again at the next look with room. Nothing is made here: the
+/// card's line (`resource::room`) still decides every new host copy.
+///
+/// Why: the sweep (`resource::let_go_idle`) lets go only of host copies no
+/// slot views, and the title's heap keeps the view of every texture it
+/// streamed in, so the card filled with what the first minutes streamed
+/// while the textures of the scene on screen waited: the coffee-shop faces
+/// (the waitress, the man in the hat) were black or red for the whole
+/// scene whenever the card was at its line (fx83, fx87, every ray-tracing
+/// run), showing the texture their slot held before (`VICTORY_KEEP_SHOWN`)
+/// while 101,691 slots in 5 s were held back for room (fx87 19:32:25).
+fn give_up_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_EVICT").is_none_or(|v| v != "0"))
+}
+
+/// [`give_up_on`]'s idle time, in milliseconds (`VICTORY_TEXTURE_EVICT_IDLE_S`,
+/// 20 s; at least 2).
+fn give_up_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let s = std::env::var("VICTORY_TEXTURE_EVICT_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        s.unwrap_or(20).max(2) * 1000
+    })
+}
+
+/// [`give_up_on`]'s bytes a round at most (`VICTORY_TEXTURE_EVICT_MB`, 512;
+/// at least 16).
+fn give_up_most() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_EVICT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(512).max(16) << 20
+    })
+}
+
+/// The frames a host copy must also have been idle for ([`give_up_on`]).
+const GIVE_UP_FRAMES: u64 = 60;
+
+/// Since the last line ([`State::room_line`]): rounds that made room
+/// ([`State::make_room`]); host copies given up and let go; their bytes;
+/// slots made stand-ins; host copies passed over (something else holds
+/// them too); slots held for room made due again when room came back
+/// (`HostHeap::texture_slots_room`); host copies given up whose title
+/// texture was asked for again before they could be let go.
+pub(crate) static GIVEN_UP: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
 /// Whether a texture that has its host copy is still brought up to date
 /// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=0`:
 /// no).
@@ -3023,6 +3079,86 @@ impl State {
         crate::resource::card_accounting(room, due, never, gone);
     }
 
+    /// A round of [`give_up_on`] after a pass that held slots back for want
+    /// of room: once a second at most, and only while slots that never had
+    /// their host copy wait for room (not the given-up ones alone). The
+    /// bytes asked for are what the card is past its line
+    /// (`resource::room_terms`) and 256 MB more, at most [`give_up_most`];
+    /// they come free once the submissions that may still read them have
+    /// run, and the next pass that finds room makes the slots held back
+    /// due at once (`HostHeap::texture_slots_room`), the given-up ones last.
+    fn make_room(host: &crate::descriptor::host::HostHeap, frame: u64) {
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms().max(1);
+        let last = LAST_MS.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 1000 {
+            return;
+        }
+        if LAST_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let (held, _) = rest(6, || host.texture_slots_waiting_for_room());
+        if held == 0 {
+            return;
+        }
+        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let over_mb = crate::resource::room_terms(memory).map_or(0, |[_, used, free, buffers, targets, line]| {
+            (used.saturating_sub(free) + buffers + targets).saturating_sub(line)
+        });
+        let budget = ((over_mb << 20) + (256 << 20)).min(give_up_most());
+        let idle_ms = give_up_idle_ms();
+        let idle = rest(6, || crate::resource::idle_held_copies(idle_ms, GIVE_UP_FRAMES, budget.saturating_mul(4)));
+        let (given, slots, passed) = rest(6, || host.give_up_idle(&idle, budget, frame));
+        let (went, bytes) = rest(6, || crate::resource::let_go_given_up(&given, idle_ms, GIVE_UP_FRAMES));
+        GIVEN_UP[0].fetch_add(1, Ordering::Relaxed);
+        GIVEN_UP[1].fetch_add(went, Ordering::Relaxed);
+        GIVEN_UP[2].fetch_add(bytes, Ordering::Relaxed);
+        GIVEN_UP[3].fetch_add(slots, Ordering::Relaxed);
+        GIVEN_UP[4].fetch_add(passed, Ordering::Relaxed);
+        GIVEN_UP[6].fetch_add(given.len() as u64 - went.min(given.len() as u64), Ordering::Relaxed);
+        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if FIRST.swap(false, Ordering::Relaxed) {
+            tracing::info!(
+                frame,
+                held,
+                over_mb,
+                candidates = idle.len(),
+                given_up = went,
+                mb = bytes >> 20,
+                slots,
+                passed_over = passed,
+                "textures picked by index wait for room: host copies nothing asked for lately are given up for them (VICTORY_TEXTURE_EVICT=0: not)"
+            );
+        }
+    }
+
+    /// The line of [`give_up_on`] every five seconds: what the rounds did
+    /// since the line before, the slots held back for room made due again
+    /// when room came back, and the slots that wait for room now. None
+    /// while nothing happened and nothing waits.
+    fn room_line(host: &crate::descriptor::host::HostHeap) {
+        static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let next = NEXT_MS.load(Ordering::Relaxed);
+        if now < next || NEXT_MS.compare_exchange(next, now + 5000, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let [rounds, went, bytes, slots, passed, back, asked] = GIVEN_UP.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let (held, given_up) = host.texture_slots_waiting_for_room();
+        if rounds == 0 && back == 0 && held == 0 && given_up == 0 {
+            return;
+        }
+        tracing::info!(
+            "textures picked by index, room for what shaders ask for now (VICTORY_TEXTURE_EVICT=0: off), in the last 5 seconds: \
+             {rounds} rounds on a full card gave up {went} host copies nothing asked for in {} s ({} MB), their {slots} slots \
+             show the grey stand-in until room comes; {passed} idle copies passed over (held by something else too), {asked} \
+             asked for again before they went; {back} slots held for room made due again when room came back; now {held} \
+             slots wait for room, {given_up} given-up slots wait to be shown again",
+            give_up_idle_ms() / 1000,
+            bytes >> 20,
+        );
+    }
+
     /// The texture side of [`State::heap_buffers`]: textures the title fills
     /// itself (streamed pages, layout-library copies) whose views sit in the
     /// view heap are created (placed textures have no host texture until
@@ -3106,7 +3242,8 @@ impl State {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
             if room {
-                host.texture_slots_room(frame);
+                let back = host.texture_slots_room(frame);
+                GIVEN_UP[5].fetch_add(back as u64, Ordering::Relaxed);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -3482,6 +3619,9 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
+                if give_up_on() {
+                    rest(6, || host.texture_slot_served(index, resource as usize));
+                }
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
@@ -3626,6 +3766,9 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+            if give_up_on() {
+                rest(6, || host.texture_slot_served(index, resource as usize));
+            }
             let memory = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
@@ -3647,6 +3790,14 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        // Slots held back for room: room is made for them out of what
+        // nothing asked for lately ([`give_up_on`]).
+        if give_up_on() {
+            if !room && refused > 0 {
+                Self::make_room(host, frame);
+            }
+            Self::room_line(host);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

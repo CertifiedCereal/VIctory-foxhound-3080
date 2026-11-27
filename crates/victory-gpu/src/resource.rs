@@ -2424,6 +2424,129 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// A host copy of a texture the title fills that nothing has asked for
+/// lately and that descriptor slots alone hold ([`idle_held_copies`]).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdleCopy {
+    /// The title texture (its address, as the table of textures has it).
+    pub(crate) texture: usize,
+    /// The host texture (its raw interface), as a slot's kept resource is.
+    pub(crate) host: usize,
+    /// References to the host texture besides the copy's own: the slots
+    /// that view it (and retired ones a running submission still holds).
+    pub(crate) holders: u64,
+    /// Its bytes on the card.
+    pub(crate) bytes: u64,
+}
+
+/// Host copies of textures the title fills that the sweep cannot let go
+/// because descriptor slots still view them (a slot keeps what it views:
+/// the title's heap of textures picked by index keeps the view of every
+/// texture it streamed in), that nothing asked for (`host_resource`, a
+/// list, a table read, the pass's upload) for `idle_ms` and `frames`
+/// frames, the longest idle first, until about `most` bytes of them.
+/// Not those of a list, of twins, made level by level, or the host
+/// copied into. Shaders that pick a texture by index tell nobody, so
+/// "asked for" is what the host sees of it; the slots of these are the
+/// caller's to make stand-ins (`descriptor::host::HostHeap::give_up_idle`)
+/// before [`let_go_given_up`].
+#[cfg(windows)]
+pub(crate) fn idle_held_copies(idle_ms: u64, frames: u64, most: u64) -> Vec<IdleCopy> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let all = textures();
+    let mut by_age: Vec<(u64, usize)> = Vec::new();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle` (a texture leaves the table before it
+        // is freed, under the lock held here).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, frames) {
+            by_age.push((used & 0xffff_ffff, at));
+        }
+    }
+    by_age.sort_unstable();
+    let mut idle = Vec::new();
+    let mut bytes = 0u64;
+    for (_, at) in by_age {
+        if bytes >= most || idle.len() >= 8192 {
+            break;
+        }
+        if crate::texture::host_wrote(at) {
+            continue;
+        }
+        // SAFETY: as above.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        if twin.is_some() || host.tiled.is_some() || host.bytes == 0 || !host.filled || std::sync::Arc::strong_count(host) != 1 {
+            continue;
+        }
+        let references = u64::from(crate::host::references(&host.texture));
+        // Held by its own alone: the sweep's to let go.
+        if references <= 1 {
+            continue;
+        }
+        use windows::core::Interface;
+        idle.push(IdleCopy { texture: at, host: host.texture.as_raw() as usize, holders: references - 1, bytes: host.bytes });
+        bytes += host.bytes;
+    }
+    idle
+}
+
+/// Lets go of the host copies in `given`, whose slots
+/// (`descriptor::host::HostHeap::give_up_idle`) show a stand-in now, as the
+/// sweep lets go of idle ones ([`let_go_idle`]): the next use makes the
+/// host copy anew and uploads the title's memory again. Not one the title
+/// released meanwhile, one asked for since (`idle_ms`, `frames`), one a
+/// list holds, or one that is another host texture by now. Returns how
+/// many went and their bytes.
+#[cfg(windows)]
+pub(crate) fn let_go_given_up(given: &[IdleCopy], idle_ms: u64, frames: u64) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    if given.is_empty() {
+        return (0, 0);
+    }
+    let all = textures();
+    let (mut went, mut bytes) = (0u64, 0u64);
+    for copy in given {
+        if !all.contains(&copy.texture) || crate::texture::host_wrote(copy.texture) {
+            continue;
+        }
+        // SAFETY: in the table, under its lock (as in `let_go_idle`).
+        let r = unsafe { &*(copy.texture as *const Resource) };
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = made.as_ref().is_some_and(|(host, _)| {
+                host.texture.as_raw() as usize == copy.host
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+            });
+            if idle {
+                // As in `let_go_idle`: the next use finds it not uploaded.
+                crate::texture::unstage(copy.texture as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        if let Some((host, _)) = gone {
+            r.host.gone.store(true, Relaxed);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            // (Dropped once the submissions that may read it have run.)
+            crate::host::retire(host);
+        }
+    }
+    (went, bytes)
+}
+
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
 #[cfg(windows)]
