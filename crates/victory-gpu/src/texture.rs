@@ -32,6 +32,10 @@ macro_rules! once {
     }};
 }
 
+/// Texture dumps and replacements (`VICTORY_TEXTURE_DUMP`,
+/// `VICTORY_TEXTURE_REPLACE`; off).
+mod pack;
+
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
@@ -96,6 +100,9 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Not a render target or depth buffer on the host (`pack` leaves those
+    /// out).
+    plain: bool,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -1926,6 +1933,9 @@ impl Staging {
                 return;
             }
         }
+        if pack::on() {
+            pack::detiled(self, held);
+        }
     }
 }
 
@@ -2390,6 +2400,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        plain: d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) == 0,
     });
     map.insert(resource as usize, s.clone());
     Some(s)
