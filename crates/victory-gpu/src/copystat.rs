@@ -791,6 +791,11 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [small, own, tight, slabs, held, as_own] = crate::pool::slab_memory();
+        tracing::info!(
+            "small textures (top level in 16 tiles of 4 KiB): {small} made as allocations of their own since the start, {own} MB so,              {tight} MB at 4 KiB (VICTORY_TEXTURE_SLAB=1 places them so); slabs (VICTORY_TEXTURE_SLAB={}): {slabs} MB in blocks,              {held} MB held by textures alive, whose textures made so far would take {as_own} MB as allocations of their own",
+            if crate::pool::slab() { 1 } else { 0 }
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
