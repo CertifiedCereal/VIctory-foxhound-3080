@@ -2120,6 +2120,108 @@ fn float_shortcuts_give_the_same_bits() {
     }
 }
 
+/// `VICTORY_LEGACY_MUL`: `operands`, `mask` and `chain` give the spelled-out
+/// form's bits for every input (0 times inf and NaN, both zeros), `dataflow`
+/// but for the sign of a zero, `sources` that too where the inputs are finite
+/// (0 times an `rsq(0)` included), on the card and on WARP.
+#[test]
+fn legacy_modes_give_what_they_claim() {
+    use super::LegacyMul;
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let sat = |dst: u8, x: u16| vop3_mod(0x110, dst, x, x, 0, 0, 0, 0, true);
+    let rsq = |dst: u8, x: u16| vop1(0x02E, dst, x); // v_rsq_f32
+    let bodies: [(&str, Vec<u32>); 9] = [
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec()),
+        ("mul_legacy by -1", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec()),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec()),
+        ("mad_legacy by 1", vop3(0x140, 0, a, ONE, c).to_vec()),
+        ("mul_legacy of a saturated", [sat(5, a), vop3(0x107, 0, vgpr(5), b, 0)].concat()),
+        ("mul_legacy of two saturated", [sat(5, a), sat(6, b), vop3(0x107, 0, vgpr(5), vgpr(6), 0)].concat()),
+        ("mul_legacy by an rsq", [&[rsq(5, b)][..], &vop3(0x107, 0, a, vgpr(5), 0)].concat()),
+        ("two mul_legacy", [vop3(0x107, 5, a, b, 0), vop3(0x107, 0, vgpr(5), c, 0)].concat()),
+        ("mad_legacy of a mul_legacy", [vop3(0x107, 5, a, b, 0), vop3(0x140, 0, vgpr(5), c, a)].concat()),
+    ];
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let run = |mode: Option<LegacyMul>, body: &[u32]| {
+        lower::TEST_LEGACY.set(mode);
+        let shader = build_valu_cs(body);
+        lower::TEST_LEGACY.set(None);
+        let mut all = Vec::new();
+        run_cases(&shader, &cases, |backend, _, _, r| all.push((backend.to_string(), r)));
+        (shader.dxil, all)
+    };
+    // (mode, exact: every bit the spelled-out form's; else but the sign of a zero)
+    // (mode, what may differ): 0 nothing, 1 the sign of a zero, 2 that too and
+    // anything where an input (memory, to the program) is an infinity or NaN
+    // or large enough to overflow.
+    let modes = [
+        (LegacyMul::Operands, 0),
+        (LegacyMul::Mask, 0),
+        (LegacyMul::Chain, 0),
+        (LegacyMul::Dataflow, 1),
+        (LegacyMul::Sources, 2),
+    ];
+    for (name, body) in &bodies {
+        let (spelled_dxil, spelled) = run(None, body);
+        for (mode, loose) in modes {
+            let (dxil, got) = run(Some(mode), body);
+            if loose == 0 && mode != LegacyMul::Chain {
+                assert_ne!(dxil, spelled_dxil, "{name}, {mode:?}: written alike");
+            }
+            assert_eq!(got.len(), spelled.len());
+            for (n, ((on, was), (_, is))) in spelled.iter().zip(&got).enumerate() {
+                let (x, y) = (f32::from_bits(*was), f32::from_bits(*is));
+                let case = cases[n % cases.len()].map(f32::from_bits);
+                // (or so large that a product of two overflows)
+                let special_input = case.iter().any(|v| !v.is_finite() || v.abs() > 1e19);
+                let same = was == is
+                    || x.is_nan() && y.is_nan()
+                    || loose >= 1 && x == 0.0 && y == 0.0
+                    || loose >= 2 && special_input;
+                assert!(same, "{name}, {mode:?} on {on} of {case:?}: {x} ({was:#x}), now {y} ({is:#x})");
+            }
+        }
+    }
+}
+
+/// Whether the card's driver fuses a product into the add that uses it: not
+/// a check, a finding (printed). `v_mad_f32` (a product, then an add) and
+/// `v_mad_legacy_f32` in `operands` of a = b = 1 + 2^-12, c = -(1 + 2^-11):
+/// separately rounded 0, fused 2^-24.
+#[test]
+fn whether_the_driver_fuses_a_product_into_its_add() {
+    use super::LegacyMul;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let x = 1.0f32 + f32::powi(2.0, -12);
+    let k = -(1.0f32 + f32::powi(2.0, -11));
+    let cases = [[x.to_bits(), x.to_bits(), k.to_bits(), 0]];
+    for (name, op, mode) in [
+        ("v_mad_f32", 0x141u16, None),
+        ("v_mad_legacy_f32 spelled", 0x140, None),
+        ("v_mad_legacy_f32 operands", 0x140, Some(LegacyMul::Operands)),
+        ("v_mad_legacy_f32 plain", 0x140, Some(LegacyMul::Plain)),
+    ] {
+        lower::TEST_LEGACY.set(mode);
+        let shader = build_valu_cs(&vop3(op, 0, a, b, c));
+        lower::TEST_LEGACY.set(None);
+        run_cases(&shader, &cases, |backend, _, _, r| {
+            let fused = if r == 0 { "separate" } else { "FUSED" };
+            eprintln!("{name} on {backend}: {:e} ({r:#x}): {fused}", f32::from_bits(r));
+        });
+    }
+}
+
 /// `VICTORY_HOST_FLOAT=7`: [`super::rdna`]'s forms of max, min, med3 and the
 /// legacy products, written on a host that is not RDNA, give on the card (and
 /// WARP) what the spelled-out ones give, but for the sign of a zero.
