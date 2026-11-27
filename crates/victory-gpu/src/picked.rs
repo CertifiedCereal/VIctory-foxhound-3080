@@ -307,6 +307,12 @@ pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
     }
 }
 
+/// Whether the copy numbered `id` was found written through views picked
+/// from the heap (`crate::shadow`'s idle copies keep those).
+pub(crate) fn found_written(id: u64) -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.found.contains(&id))
+}
+
 /// Since the last frame-rate line: bytes declared, and bytes looked at.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
