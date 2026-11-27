@@ -5648,6 +5648,100 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// Shader-view texture slots shown magenta instead of null
+/// ([`magenta_for`]) since the start.
+pub(crate) static MAGENTA: AtomicU64 = AtomicU64::new(0);
+
+/// With `VICTORY_NULL_MAGENTA=1` (off by default; release and diagnostics
+/// builds), a 2D colour texture view that shows nothing yet shows magenta
+/// instead of zeros: on the screen, a texture that is not there (its slot
+/// made null: not made yet, its memory away, refused) is told from one whose
+/// contents are black. Picture diagnostics only; reads that should give 0
+/// give (1, 0, 1, 1). `words`: the title's view description (format, then
+/// dimension). False if the slot is to be made null as before.
+///
+/// Ported from ZSlayerHQ/VIctory-ALFRED (`victory/crates/victory-gpu/src/
+/// descriptor/host.rs` `magenta_for`, GPL-3.0-or-later), there for placed
+/// views in diagnostics builds only; here for shader views as well.
+fn magenta_for(words: &[u32], at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_NULL_MAGENTA").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let (Some(&format), Some(&dimension)) = (words.first(), words.get(1)) else {
+        return false;
+    };
+    // Block-compressed colour (BC1 to BC3, BC7) and 8-bit RGBA and BGRA.
+    let colour = matches!(format, 27..=29 | 70..=78 | 87..=91 | 97..=99);
+    if dimension != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || !colour {
+        return false;
+    }
+    let (Some(host), Some(texture)) = (host(), magenta()) else {
+        return false;
+    };
+    // SAFETY: a slot of our heap and a live texture.
+    unsafe { host.device.CreateShaderResourceView(texture, None, at) };
+    if MAGENTA.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!("VICTORY_NULL_MAGENTA=1: texture slots that would read zeros show magenta");
+    }
+    true
+}
+
+/// One magenta texel, written by the processor ([`magenta_for`]).
+fn magenta() -> Option<&'static ID3D12Resource> {
+    struct Texel(Option<ID3D12Resource>);
+    // SAFETY: a D3D12 resource (free-threaded), never written after it is made.
+    unsafe impl Send for Texel {}
+    unsafe impl Sync for Texel {}
+    static TEXTURE: std::sync::OnceLock<Texel> = std::sync::OnceLock::new();
+    TEXTURE
+        .get_or_init(|| {
+            Texel((|| {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let mut texture: Option<ID3D12Resource> = None;
+                // SAFETY: valid descriptions and an out pointer; the texel is
+                // written while nothing reads the texture.
+                unsafe {
+                    host()?
+                        .device
+                        .CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut texture,
+                        )
+                        .ok()?;
+                    let texture = texture?;
+                    texture.Map(0, None, None).ok()?;
+                    let texel = [255u8, 0, 255, 255];
+                    let wrote = texture.WriteToSubresource(0, None, texel.as_ptr().cast(), 4, 4);
+                    texture.Unmap(0, None);
+                    wrote.ok()?;
+                    Some(texture)
+                }
+            })())
+        })
+        .0
+        .as_ref()
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -5671,8 +5765,16 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Shader(_, Some(desc)) => {
+            if magenta_for(desc, at) {
+                return;
+            }
+            return null_like(desc, at);
+        }
         View::Placed(false, _, desc) => {
+            if magenta_for(&desc[..10], at) {
+                return;
+            }
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
