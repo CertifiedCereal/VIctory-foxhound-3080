@@ -1217,27 +1217,61 @@ fn lds_meetings(
     // per region: LDS reads, LDS writes
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    // (the LDS accesses that need an order between the two host waves)
+    let lds_op = |b: usize, k: usize, i: &crate::ir::Inst| {
+        let name = i.name();
+        (matches!(i.fields, Fields::Ds { .. })
+            && !name.starts_with("ds_swizzle")
+            && !name.contains("permute")
+            && !unordered.contains(&(b, k)))
+        .then_some(name)
+    };
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
         }
         let r = find(&mut region, b);
         for (k, i) in block.insts.iter().enumerate() {
-            let name = i.name();
-            if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
-                continue;
-            }
-            if unordered.contains(&(b, k)) {
-                continue; // (no meeting: [`LdsOrder`])
-            }
+            let Some(name) = lds_op(b, k, i) else {
+                continue; // (not LDS, or no meeting: [`LdsOrder`])
+            };
             if name.starts_with("ds_read") {
                 reads[r] = true;
             } else {
                 writes[r] = true;
+                // Only ordinary stores are write-only. An atomic depends on the LDS value
+                // before it even when it returns nothing (after Davidjc13/VIctory-7900XTX
+                // bab12678): a minimum in one host wave and an add in the other give a
+                // different word in each order.
+                reads[r] |= !(name.starts_with("ds_write_b") || name.starts_with("ds_write2"));
             }
         }
     }
-    if (0..n).any(|r| reads[r] && writes[r]) {
+    // A region that reads and writes is still taken when every access is the same
+    // commuting integer reduction with no value returned: the final value at each address
+    // does not depend on which half runs first.
+    for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
+        let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
+        let mut ops = blocks
+            .iter()
+            .flat_map(|&b| p.blocks[b].insts.iter().enumerate().filter_map(move |(k, i)| lds_op(b, k, i)));
+        if let Some(op) = ops.next()
+            && matches!(
+                op,
+                "ds_add_u32"
+                    | "ds_sub_u32"
+                    | "ds_and_b32"
+                    | "ds_or_b32"
+                    | "ds_xor_b32"
+                    | "ds_min_i32"
+                    | "ds_max_i32"
+                    | "ds_min_u32"
+                    | "ds_max_u32"
+            )
+            && ops.all(|next| next == op)
+        {
+            continue;
+        }
         return None;
     }
     let mut meet = vec![(false, false); n];
