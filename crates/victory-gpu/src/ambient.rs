@@ -191,6 +191,20 @@ fn air() -> f32 {
     })
 }
 
+/// The most of the title's own diffuse light that is kept, as a multiple of
+/// the estimate (`VICTORY_AMBIENT_MOST=<multiple>`, 4 if unset). The bound
+/// was there for what the probes' memory held while the rays walked unbuilt
+/// structures; with `VICTORY_RAYS_MISS=1` the title's light is the sky's
+/// through its own gather, and a bound tied to the estimate (the frames
+/// before) holds a room that starts dark dark: a higher one lets it through.
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(4.0)
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -722,7 +736,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
