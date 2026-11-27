@@ -1,5 +1,9 @@
 //! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): white
+//! default; F3 shows and hides it while our window has the focus; in
+//! diagnostics builds only). In every build, with `VICTORY_FPS_LINE=1` (off
+//! by default), the frames rendered a second as one line in the same corner
+//! while the panel is not shown (ported from trustno1-coder/VIctory-NVIDIA
+//! 22c6be2e, where its F1 menu draws it). The panel: white
 //! text on a black box in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
 //! thread. Made again twice a second from the counters of
@@ -36,7 +40,26 @@ const UPLOADS: usize = 4;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_PANEL"))
+}
+
+/// Whether the frame-rate line is shown while the panel is not
+/// (`VICTORY_FPS_LINE=1`).
+fn fps_line_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FPS_LINE").is_some_and(|v| v == "1"))
+}
+
+/// That line for a rate in tenths of a frame a second (0: none yet, no line).
+fn fps_text(tenths: u32) -> Option<String> {
+    (tenths > 0).then(|| format!("FPS {:.1}", f64::from(tenths) / 10.0))
+}
+
+/// What the card's buffer holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Holds {
+    Panel,
+    Line,
 }
 
 /// Whether it is shown now.
@@ -177,7 +200,10 @@ const COUNTERS: usize = 11;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
+        #[cfg(feature = "diagnostics")]
+        let recording = crate::copystat::peek(crate::copystat::C::RecordNs);
+        #[cfg(not(feature = "diagnostics"))]
+        let recording = 0;
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
@@ -189,7 +215,7 @@ impl Counters {
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
-            peek(C::RecordNs),
+            recording,
             crate::draw::drawn(),
         ])
     }
@@ -205,11 +231,25 @@ impl Counters {
     }
 }
 
+/// The process's memory in bytes: in physical memory, and committed
+/// (private bytes).
+fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = crate::copystat::process_memory();
+    let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     vec![
@@ -292,6 +332,12 @@ pub(super) struct Panel {
     before: Counters,
     lines: Vec<String>,
     changed: bool,
+    /// The frame-rate line, the rate it was made for, and whether it is new.
+    fps: Option<String>,
+    fps_tenths: u32,
+    fps_changed: bool,
+    /// What the card's buffer was last written with.
+    holds: Option<Holds>,
     buffers: Option<Buffers>,
     failed: bool,
 }
@@ -308,6 +354,10 @@ impl Panel {
             before: Counters::default(),
             lines: Vec::new(),
             changed: false,
+            fps: None,
+            fps_tenths: 0,
+            fps_changed: false,
+            holds: None,
             buffers: None,
             failed: false,
         }
@@ -316,7 +366,13 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
+        if fps_line_on() {
+            let tenths = super::METER_FPS_TENTHS.load(Ordering::Relaxed);
+            if tenths != self.fps_tenths {
+                (self.fps_tenths, self.fps, self.fps_changed) = (tenths, fps_text(tenths), true);
+            }
+        }
+        if cfg!(feature = "diagnostics") && pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
         if !shown().load(Ordering::Relaxed) {
@@ -358,11 +414,23 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if self.failed {
             return;
         }
+        // The panel, or with it hidden the frame-rate line (if asked for and there is a rate).
+        let holds = if shown().load(Ordering::Relaxed) {
+            if self.lines.is_empty() {
+                return;
+            }
+            Holds::Panel
+        } else if self.fps.is_some() {
+            Holds::Line
+        } else {
+            return;
+        };
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
@@ -370,13 +438,28 @@ impl Panel {
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, format, scale);
             self.failed = self.buffers.is_none();
-            self.changed = true;
+            self.holds = None;
         }
         let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines);
+        let fresh = match holds {
+            Holds::Panel => std::mem::take(&mut self.changed),
+            Holds::Line => std::mem::take(&mut self.fps_changed),
+        };
+        if fresh || self.holds != Some(holds) {
+            match (holds, &self.fps) {
+                (Holds::Line, Some(line)) => buffers.write(std::slice::from_ref(line)),
+                _ => buffers.write(&self.lines),
+            }
+            self.holds = Some(holds);
         }
-        let (w, h) = size(scale);
+        // The whole box, or of it the first line's part.
+        let (w, h) = match (holds, &self.fps) {
+            (Holds::Line, Some(line)) => (
+                (line.len() as u32 * CELL.0 + 2 * RIM) * scale,
+                (CELL.1 + 2 * RIM) * scale,
+            ),
+            _ => size(scale),
+        };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -396,8 +479,8 @@ impl Panel {
                         Offset: 0,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: format,
-                            Width: w,
-                            Height: h,
+                            Width: size(scale).0,
+                            Height: size(scale).1,
                             Depth: 1,
                             RowPitch: buffers.pitch,
                         },
@@ -461,6 +544,16 @@ mod tests {
             // Nothing past a line's end.
             assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
         }
+    }
+
+    /// The frame-rate line: none before a rate, then one that fits the box.
+    #[test]
+    fn the_frame_rate_line_is_told() {
+        assert_eq!(fps_text(0), None);
+        assert_eq!(fps_text(275).as_deref(), Some("FPS 27.5"));
+        let line = fps_text(99_999).unwrap();
+        assert!(line.len() <= COLUMNS as usize);
+        assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
     }
 
     #[test]
