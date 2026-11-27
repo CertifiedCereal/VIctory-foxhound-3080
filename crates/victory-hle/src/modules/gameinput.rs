@@ -21,6 +21,11 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+// PS5 pads (DualSense, DualSense Edge) read straight from HID, over USB or
+// Bluetooth (from LooperSalty/AnyXboxX, via trustno1-coder/VIctory-NVIDIA).
+#[cfg(any(windows, test))]
+mod dualsense;
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -1336,6 +1341,27 @@ mod host {
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         mouse: MouseState,
+        /// This poll's pads (XInput, then HID PS5 pads in the free slots),
+        /// and the HID connection owning each slot.
+        pads: [Option<PadState>; PADS],
+        hid_slots: [Option<u64>; PADS],
+    }
+
+    impl Host {
+        /// The XInput pad in `slot`.
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
+            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+                return None;
+            }
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                return None;
+            }
+            self.empty_until[slot] = None;
+            Some(convert(&state.Gamepad))
+        }
     }
 
     impl Source for Host {
@@ -1349,17 +1375,21 @@ mod host {
             Some(self.mouse)
         }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
+            // All slots at once, when slot 0 is asked for (a poll asks for
+            // them in order): XInput first; PS5 pads read from HID take the
+            // slots XInput leaves free (`VICTORY_DUALSENSE`: 0 off, 1 both,
+            // unset: only while XInput lists no pad, so a pad an XInput
+            // emulator also shows is not read twice).
+            if slot == 0 {
+                let xinput = std::array::from_fn(|slot| self.xinput(slot));
+                self.pads = super::dualsense::slots(
+                    super::dualsense::mode(),
+                    xinput,
+                    &mut self.hid_slots,
+                    super::dualsense::pads,
+                );
             }
-            let mut state = XINPUT_STATE::default();
-            // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
-            }
-            self.empty_until[slot] = None;
-            let pad = convert(&state.Gamepad);
+            let pad = self.pads[slot]?;
             // The scripted keys (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`) also
             // drive the first pad, by the stand-in pad's table: its buttons,
             // and its sticks and triggers where they push further. With a
@@ -1397,6 +1427,11 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A slot a PS5 pad read from HID holds: its own output report.
+            if let Some(id) = self.hid_slots[slot] {
+                super::dualsense::rumble(id, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
@@ -1858,6 +1893,16 @@ mod tests {
         let held = PadState { buttons: B, left_x: -0.9, ..Default::default() };
         let both = with_scripted(held, &[b'W', b'X']);
         assert_eq!((both.left_x, both.left_y, both.buttons), (-0.9, 1.0, B | X));
+    }
+
+    #[test]
+    fn one_pad_seen_twice_reads_as_itself() {
+        // `VICTORY_DUALSENSE=1` with an XInput emulator: the same DualSense in
+        // two host slots. The one pad (`VICTORY_ONE_PAD`) merges them into
+        // what either says: no doubled buttons, no axis pushed further.
+        let pad = PadState { buttons: A | LEFT_SHOULDER, left_trigger: 0.4, left_x: -0.3, left_y: 0.8, right_x: 0.1, right_y: -0.6, ..Default::default() };
+        let one = [Some(pad), Some(pad), None, None].into_iter().flatten().fold(fallback(&[]), merged);
+        assert_eq!(one, pad);
     }
 
     #[test]
