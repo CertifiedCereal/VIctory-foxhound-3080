@@ -502,7 +502,160 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        // A buffer of its own (not a piece of the pool's blocks) that no list
+        // holds (each that recorded an upload from it held it until it had
+        // run): with `VICTORY_STAGING_SPARE`, the next staging of its size
+        // may have it.
+        if self._piece.is_none() && self.base == 0 {
+            keep_spare(self.buffer.clone(), self.data, staging_bytes(self.bytes));
+        }
     }
+}
+
+/// Whether a staging buffer of its own that no texture holds any more is kept
+/// for the next staging of its size (`VICTORY_STAGING_SPARE=1`, 512 MB of
+/// them at most, or `=<MB>` for another limit; off by default: every staging
+/// buffer is made at its exact size, as before). Only buffers made outside
+/// the texture pool (`VICTORY_TEXTURE_POOL=0`, as the main launcher runs)
+/// are kept: the pool's own pieces go back to the pool.
+///
+/// A staging buffer is let go a few idle frames after its texture was last
+/// sampled ([`let_go_idle`]), and the next list that samples the texture
+/// makes one anew. Making one is a committed resource in the upload heap:
+/// pages the system zeroes and the card maps, on the recording thread
+/// (ZSlayerHQ's runtime quotes another fork's 674 µs for 512 KiB made,
+/// against 20 µs for one kept). Ported from ZSlayerHQ/VIctory-ALFRED
+/// `victory/crates/victory-gpu/src/texture.rs` (`spare_on`, `keep_spare`,
+/// `take_staging`, `let_go_spare`; GPL-3.0-or-later), where it is on by
+/// default.
+fn spare_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let Ok(text) = std::env::var("VICTORY_STAGING_SPARE") else {
+            return 0;
+        };
+        match text.trim().parse::<u64>() {
+            Ok(0) | Err(_) => 0,
+            Ok(1) => 512 << 20,
+            Ok(mb) => mb << 20,
+        }
+    })
+}
+
+/// Staging buffers no texture holds, by their bytes; their bytes in all.
+struct Spare {
+    by_size: std::collections::BTreeMap<u64, Vec<Kept>>,
+    bytes: u64,
+}
+
+/// A spare buffer, still mapped at `data`, kept since `since`
+/// (`crate::host::moment`).
+struct Kept {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    since: u64,
+}
+
+// SAFETY: buffers no list uses, and their mappings, which only the thread
+// that takes one back writes.
+unsafe impl Send for Spare {}
+
+static SPARE: Mutex<Spare> = Mutex::new(Spare {
+    by_size: std::collections::BTreeMap::new(),
+    bytes: 0,
+});
+
+/// Since the start: staging buffers taken from the spare ones instead of
+/// made, and their bytes.
+static SPARE_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The bytes a staging buffer of its own for `total` is made with: with
+/// [`spare_most`], rounded up to an eighth of its power of two and to 64 KiB,
+/// so that textures of nearby sizes take each other's (an eighth more
+/// memory at most); else `total`.
+fn staging_bytes(total: u64) -> u64 {
+    if spare_most() == 0 {
+        return total;
+    }
+    let step = (total.max(1).next_power_of_two() / 8).max(64 << 10);
+    total.next_multiple_of(step)
+}
+
+/// Keeps a staging buffer of `bytes` for the next staging of that size, if
+/// there is room.
+fn keep_spare(buffer: ID3D12Resource, data: *mut u8, bytes: u64) {
+    let most = spare_most();
+    if most == 0 {
+        return;
+    }
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.bytes + bytes > most {
+        return;
+    }
+    spare.bytes += bytes;
+    spare.by_size.entry(bytes).or_default().push(Kept {
+        buffer,
+        data,
+        since: crate::host::moment(),
+    });
+}
+
+/// A staging buffer of `bytes` ([`staging_bytes`]) and its mapping: a spare
+/// one, its first `zero` bytes zeroed as a new one's are, else a new one.
+fn take_staging(host: &crate::host::Host, bytes: u64, zero: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let kept = if spare_most() == 0 {
+        None
+    } else {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = spare.by_size.get_mut(&bytes).and_then(Vec::pop);
+        if kept.is_some() {
+            spare.bytes -= bytes;
+            if spare.by_size.get(&bytes).is_some_and(Vec::is_empty) {
+                spare.by_size.remove(&bytes);
+            }
+        }
+        kept
+    };
+    let Some(kept) = kept else {
+        return host.upload_buffer(bytes);
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    if SPARE_TAKEN[0].fetch_add(1, Relaxed) == 0 {
+        tracing::info!("VICTORY_STAGING_SPARE: staging buffers are taken from those kept");
+    }
+    SPARE_TAKEN[1].fetch_add(bytes, Relaxed);
+    // SAFETY: the buffer's mapping, `bytes` long; no list uses the buffer.
+    unsafe { kept.data.write_bytes(0, zero.min(bytes) as usize) };
+    Some((kept.buffer, kept.data))
+}
+
+/// Lets go of the spare buffers kept for `idle_ms` and `frames` frames.
+fn let_go_spare(idle_ms: u64, frames: u64) {
+    if spare_most() == 0 {
+        return;
+    }
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut freed = 0;
+    spare.by_size.retain(|&bytes, kept| {
+        kept.retain(|k| {
+            let keep = !crate::host::long_ago(k.since, idle_ms, frames);
+            if !keep {
+                freed += bytes;
+            }
+            keep
+        });
+        !kept.is_empty()
+    });
+    spare.bytes -= freed;
+}
+
+/// Staging buffers taken from the spare ones since the start and their
+/// bytes, then the spare ones now and their bytes (`VICTORY_STAGING_SPARE`).
+pub(crate) fn spare() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let count = spare.by_size.values().map(|k| k.len() as u64).sum();
+    [SPARE_TAKEN[0].load(Relaxed), SPARE_TAKEN[1].load(Relaxed), count, spare.bytes]
 }
 
 /// For the memory line: staging buffers alive, their bytes, and how many
@@ -538,6 +691,10 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    // Spare buffers no staging has taken for as long go too
+    // (`VICTORY_STAGING_SPARE`).
+    let_go_spare(idle_ms, IDLE_FRAMES);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
@@ -545,7 +702,6 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -563,6 +719,16 @@ pub(crate) fn let_go_idle() {
     });
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+        if spare_most() > 0 {
+            let [taken, taken_bytes, kept, kept_bytes] = spare();
+            crate::host::trail(|| {
+                format!(
+                    "spare staging (VICTORY_STAGING_SPARE): {taken} taken since the start ({} MiB), {kept} kept now ({} MiB)",
+                    taken_bytes >> 20,
+                    kept_bytes >> 20
+                )
+            });
+        }
     }
 }
 
@@ -2180,7 +2346,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            // `VICTORY_STAGING_SPARE`: a kept one of the rounded size, else a
+            // new one (of exactly `total` with the switch off, as before).
+            let (buffer, data) = take_staging(host, staging_bytes(total), total)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
