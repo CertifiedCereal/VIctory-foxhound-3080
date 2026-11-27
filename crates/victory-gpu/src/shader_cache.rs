@@ -60,6 +60,12 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
+        // And whether atomic subtractions on group memory are written as
+        // compare-exchange loops ([`atomic_sub_setting`]): decided by the
+        // host adapter's vendor (NVIDIA), so part of the translation.
+        bytes.extend_from_slice(b"VICTORY_ATOMIC_SUB_LOOP=");
+        bytes.push(u8::from(atomic_sub_setting()));
+        bytes.push(0);
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -145,9 +151,34 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// Tells the translator, once, what the host's shader compiler needs, and
+/// returns it: whether atomic subtractions on group memory are written as
+/// compare-exchange loops ([`victory_shader::emit::atomic_sub_loops`]),
+/// which NVIDIA's compiler needs (it refuses such a pipeline as out of
+/// memory). Decided by the vendor of the adapter the host device is made
+/// on; `VICTORY_ATOMIC_SUB_LOOP=1` or `=0` says otherwise. Called before
+/// anything is translated or a cache keyed.
+pub fn atomic_sub_setting() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| {
+        const NVIDIA: u32 = 0x10DE;
+        let on = match std::env::var("VICTORY_ATOMIC_SUB_LOOP").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => crate::host::default_adapter_vendor() == Some(NVIDIA),
+        };
+        victory_shader::emit::set_atomic_sub_loops(on);
+        if on {
+            tracing::info!("atomic subtractions on group memory are compare-exchange loops");
+        }
+        on
+    })
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    atomic_sub_setting();
     // (by the hash the log names the container by, `pipeline::shader`: the translator
     // picks programs by it for `VICTORY_WAVE_WIDE_LAST`)
     let translate = |c: &[u8]| {

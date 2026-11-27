@@ -671,6 +671,11 @@ impl Shader {
         } else if self.pixel && self.stamps > 0 {
             STAMPS_LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // After the clean-up, which may be what leaves a value written as a
+        // negation: no feature comes or goes with the loops.
+        if super::atomic_sub_loops() {
+            self.m.atomic_subtracts();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
