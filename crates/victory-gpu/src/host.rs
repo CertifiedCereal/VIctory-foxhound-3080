@@ -876,6 +876,69 @@ fn vram_budget_cap() -> Option<u64> {
     })
 }
 
+/// The D3D12 background processing mode `VICTORY_D3D12_BACKGROUND` names,
+/// with its name: `0` or `no-background`, `allowed`, `intrusive`,
+/// `no-profiling` (any case); `None` for anything else (no call is made).
+/// After ZSlayerHQ/VIctory-ALFRED `victory/crates/victory-gpu/src/host/background.rs`
+/// (GPL-3.0-or-later).
+fn background_mode(text: &str) -> Option<(D3D12_BACKGROUND_PROCESSING_MODE, &'static str)> {
+    let mode = match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "no-background" => (D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, "no-background"),
+        "allowed" => (D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, "allowed"),
+        "intrusive" => (D3D12_BACKGROUND_PROCESSING_MODE_ALLOW_INTRUSIVE_MEASUREMENTS, "intrusive"),
+        "no-profiling" => (D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM, "no-profiling"),
+        other => {
+            if !other.is_empty() {
+                tracing::warn!(
+                    value = other,
+                    "VICTORY_D3D12_BACKGROUND: no such mode (0, allowed, intrusive, no-profiling); no call is made"
+                );
+            }
+            return None;
+        }
+    };
+    Some(mode)
+}
+
+/// `VICTORY_D3D12_BACKGROUND_COMMIT_S`: `after` seconds from now, on a thread
+/// of its own, the driver is asked to apply what it measured
+/// (`COMMIT_RESULTS_HIGH_PRIORITY`, background work allowed from then on);
+/// one line when it is asked and one when it says it is done (or after 10
+/// minutes without).
+fn background_commit(device: ID3D12Device6, after: u64) {
+    struct Device(ID3D12Device6);
+    // SAFETY: D3D12 devices are free-threaded.
+    unsafe impl Send for Device {}
+    let device = Device(device);
+    let _ = std::thread::Builder::new().name("victory d3d12 commit".into()).spawn(move || {
+        let device = device;
+        std::thread::sleep(std::time::Duration::from_secs(after));
+        // SAFETY: an event of our own, waited for and closed here.
+        unsafe {
+            let Ok(event) = CreateEventW(None, true, false, None) else { return };
+            let mut more = windows::core::BOOL::default();
+            let started = std::time::Instant::now();
+            let set = device.0.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
+                D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY,
+                Some(event),
+                Some(&raw mut more),
+            );
+            tracing::info!(after_s = after, ok = set.is_ok(), error = ?set.as_ref().err(), "D3D12 background: the driver is asked to apply what it measured (VICTORY_D3D12_BACKGROUND_COMMIT_S)");
+            if set.is_ok() {
+                let waited = WaitForSingleObject(event, 600_000);
+                tracing::info!(
+                    done = waited == windows::Win32::Foundation::WAIT_OBJECT_0,
+                    ms = started.elapsed().as_millis() as u64,
+                    further_measurements_wanted = more.as_bool(),
+                    "D3D12 background: the driver's recompile by measurement"
+                );
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+    });
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -972,16 +1035,33 @@ fn create() -> windows::core::Result<Host> {
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
         // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+        // The other modes (`background_mode`, after ZSlayerHQ/VIctory-ALFRED's
+        // `host/background.rs`): `allowed`, `no-profiling`, and `intrusive`,
+        // which lets the driver measure the shaders as they run; with
+        // `VICTORY_D3D12_BACKGROUND_COMMIT_S=<s>` the driver is asked, that
+        // many seconds after the device is made, to recompile them by what it
+        // measured (`D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY`):
+        // the profile-guided path of D3D12. Whether NVIDIA's driver does
+        // anything with it is what the switch is for.
+        if let Ok(text) = std::env::var("VICTORY_D3D12_BACKGROUND")
+            && let Some((mode, name)) = background_mode(&text)
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
-            let set = device6.SetBackgroundProcessingMode(
-                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
-                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
-                None,
-                None,
-            );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
+            let set = device6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None);
+            match name {
+                "no-background" => tracing::info!(
+                    ok = set.is_ok(),
+                    "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)"
+                ),
+                _ => tracing::info!(mode = name, ok = set.is_ok(), error = ?set.err(), "D3D12 background processing mode set (VICTORY_D3D12_BACKGROUND)"),
+            }
+            if let Some(after) = std::env::var("VICTORY_D3D12_BACKGROUND_COMMIT_S")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&s| s > 0)
+            {
+                background_commit(device6, after);
+            }
         }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
