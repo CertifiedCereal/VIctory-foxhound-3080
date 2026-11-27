@@ -200,14 +200,14 @@ fn bake_exact() -> bool {
 
 /// After the looks of [`RECHECK_FRAMES`], an uploaded texture picked by index
 /// is looked at again every this many frames for as long as its slot holds it
-/// (`VICTORY_HEAP_RECHECK_EVERY=<frames>`, 300 if unset, `0`: never, as
+/// (`VICTORY_HEAP_RECHECK_EVERY=<frames>`, 0 (never) if unset: with every texture loaded it cost 3-4 fps, fx97/fx98;
 /// before). Textures were found changed 576 frames after their upload, at
 /// the last look (run fx73); one changed after it kept the bytes of before
 /// for the rest of the run. After fxceless's e4245f3c (black faces).
 fn recheck_every() -> Option<u64> {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
-        std::env::var("VICTORY_HEAP_RECHECK_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300)
+        std::env::var("VICTORY_HEAP_RECHECK_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
     });
     (every > 0).then_some(every)
 }
