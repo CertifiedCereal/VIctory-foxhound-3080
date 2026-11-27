@@ -3981,8 +3981,26 @@ impl State {
             // final-3: the miss program's depth and most of its textures).
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-            let resource = match view {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
+            // With VICTORY_AMBIENT_KINDS=1 the view in the title's table must be
+            // of the kind asked for: an SRV place holding an unordered view (or
+            // the reverse) would bind a descriptor of the wrong type in the
+            // stand-in's table (D3D12 error 646, CopyDescriptors type mismatch;
+            // Jeremy Goldberg, trustno1-coder/VIctory-NVIDIA c05b44b3). Off: any
+            // view kind is taken, as before.
+            let resource = match (kind, view) {
+                (ResourceType::Srv, View::Shader(r, _)) | (ResourceType::Uav, View::Unordered(r, ..)) => r,
+                (_, View::Shader(r, _) | View::Unordered(r, ..)) => {
+                    static KINDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if !*KINDS.get_or_init(|| std::env::var("VICTORY_AMBIENT_KINDS").is_ok_and(|v| v.trim() == "1")) {
+                        r
+                    } else {
+                        static REFUSED: AtomicU64 = AtomicU64::new(0);
+                        if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::info!(?role, ?kind, slot, offset, "stand-in: a table place holds a view of the other kind; not taken (VICTORY_AMBIENT_KINDS, counted once)");
+                        }
+                        return None;
+                    }
+                }
                 _ => return None,
             };
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
