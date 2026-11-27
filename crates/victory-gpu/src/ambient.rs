@@ -220,6 +220,44 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// The programs' text with this run's switches (`VICTORY_AMBIENT_HUE`,
+/// `VICTORY_AMBIENT_FLOOR`); with neither set it computes as [`SOURCE`] did.
+fn source() -> String {
+    let floor = floor();
+    format!(
+        "#define HUE {}\n#define FLOOR {}\n#define FLOOR_LEVEL {:?}\n{SOURCE}",
+        u32::from(hue()),
+        u32::from(floor > 0.0),
+        floor
+    )
+}
+
+/// (Scarlet port from clankenjoyer/scarlet-fps 77a4df78, `VICTORY_AMBIENT_HUE=1`,
+/// default off) In the raise, what the title's own program left in the image
+/// is weighed by how far its hue is from the estimate's: kept where it can be
+/// the light's there, dropped where it is another hue (memory the program
+/// never wrote: magenta and violet patches).
+fn hue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_HUE").is_some_and(|v| v == "1"))
+}
+
+/// (Scarlet port from clankenjoyer/scarlet-fps 77a4df78, `VICTORY_AMBIENT_FLOOR=<level>`,
+/// unset or 0: none) The least the estimate of the indirect light is, in the
+/// image's own units: deep shade, unlit rooms and nights otherwise go black
+/// where the console's traced light has a little. Their launcher dropped it
+/// again (baf0bd8e: "nights looked unnatural"); try small levels.
+fn floor() -> f32 {
+    static LEVEL: OnceLock<f32> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
@@ -474,6 +512,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+#if FLOOR > 0
+    found = max(found, float3(1.0, 0.98, 0.94) * FLOOR_LEVEL * open);
+#endif
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -489,6 +530,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+#if HUE
+    // (Scarlet port, `VICTORY_AMBIENT_HUE=1`) What the program left is kept
+    // only where its hue can be the light's here: memory it never wrote is
+    // of other hues (magenta and violet patches). A gate by hue distance,
+    // beside the two thresholds above.
+    float3 hue_was = was / max(dot(was, LUMA), 1e-6);
+    float3 hue_now = found / max(dot(found, LUMA), 1e-6);
+    was *= saturate((2.0 - length(hue_was - hue_now)) / 0.8);
+#endif
     float3 now = max(was, found);
     light[p] = pack(now);
     if (once > 0.0) {
@@ -532,7 +582,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{}", source()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {

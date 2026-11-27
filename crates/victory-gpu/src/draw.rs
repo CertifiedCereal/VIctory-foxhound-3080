@@ -1839,7 +1839,48 @@ impl State {
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+    /// With `VICTORY_PLANE_NOW=1`, a depth plane this draw uses before the
+    /// pass that gives it its twin's contents gets that pass first, and the
+    /// draw is prepared again.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let done = self.prepare_for_once(list, indexed, mesh);
+        if done && self.planes_due(list) {
+            return self.prepare_for_once(list, indexed, mesh);
+        }
+        done
+    }
+
+    /// (Scarlet port from Yaekai/victory-scarlett-3070, `VICTORY_PLANE_NOW=1`)
+    /// After a bind: the depth planes this draw or dispatch uses before their
+    /// pass (`HostList::twin_use`) get the pass now, and the title's state is
+    /// set on the list again: true then, and the caller binds anew. Without
+    /// the switch nothing is collected and this is false.
+    fn planes_due(&mut self, list: &HostList) -> bool {
+        if !crate::host::plane_now() {
+            return false;
+        }
+        let late = list.take_plane_late();
+        if late.is_empty() {
+            return false;
+        }
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
+            for (depth, _) in &late {
+                // SAFETY: a live texture.
+                let d = unsafe { depth.texture.GetDesc() };
+                tracing::info!(
+                    depth = format_args!("{}x{}x{} format {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0),
+                    "a depth plane used before the pass that gives it its twin's contents: the pass is recorded first (VICTORY_PLANE_NOW=1)"
+                );
+            }
+        }
+        list.planes_now(&late);
+        crate::host::PLANE_NOW_DONE.fetch_add(late.len() as u64, Ordering::Relaxed);
+        self.replay(list);
+        true
+    }
+
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3882,7 +3923,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -4814,7 +4855,41 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        // (Scarlet port, `VICTORY_LIST_ALIAS_EXACT=1`) A view of
+                        // an aliased texture is not taken as ready by the
+                        // epoch alone: its copy follows the source's writes
+                        // (`crate::resource::alias_of`), which the epoch does
+                        // not see.
+                        let alias_view = (kind == ResourceType::Srv
+                            && list_alias_exact()
+                            && listed.ready.0 == list.epoch()
+                            && listed.ready.1 == tested.0)
+                            .then(|| crate::descriptor::host::listed_view(recording, words))
+                            .flatten()
+                            .filter(aliased_view);
+                        if let Some(view) = alias_view {
+                            let (epoch, steps) = (list.epoch(), list.deferred_steps());
+                            let _ = crate::residency::take_staging_deferred();
+                            TESTED_DEPTH.set((tested.0, false));
+                            readable(list, kind, &view);
+                            let depth = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                            LIST_ALIAS[0].fetch_add(1, Ordering::Relaxed);
+                            if list.epoch() != epoch || list.deferred_steps() != steps {
+                                // The skip would have read stale texels.
+                                LIST_ALIAS[1].fetch_add(1, Ordering::Relaxed);
+                                if !crate::residency::take_staging_deferred() {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                }
+                                static SAID: AtomicU64 = AtomicU64::new(0);
+                                if SAID.fetch_add(1, Ordering::Relaxed) < 30 {
+                                    tracing::info!(
+                                        view = %alias_label(&view),
+                                        "an aliased texture's copy redone where the list's views took it as ready (VICTORY_LIST_ALIAS_EXACT=1): without it this draw reads the copy as it was"
+                                    );
+                                }
+                            }
+                        } else if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
@@ -5506,7 +5581,7 @@ impl State {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
                 MESH => self.prepare_for(list, false, true),
-                DISPATCH => self.bind(list, p, true),
+                DISPATCH => self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true)),
                 _ => false,
             };
             if !ran {
@@ -5786,6 +5861,62 @@ impl RecordHash {
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
     }
+}
+
+/// (Scarlet port from Yaekai/victory-scarlett-3070, `VICTORY_LIST_ALIAS_EXACT=1`,
+/// default off) Views of new tables known ready in the list (`make_listed`'s
+/// `ready`) are made readable again when they show an aliased texture
+/// ([`aliased_view`]): an alias copy follows its source's writes, which the
+/// list's epoch does not track (their notes: a stale read once a frame in the
+/// title's lighting filter).
+fn list_alias_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_ALIAS_EXACT").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_LIST_ALIAS_EXACT`) Ready skips refused for an aliased texture,
+/// and of them those whose readable() did something (the copy was due).
+static LIST_ALIAS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether `view` (directly or placed in memory) shows a texture read through
+/// an alias copy (`crate::resource::alias_of`).
+fn aliased_view(view: &View) -> bool {
+    alias_resource(view).is_some_and(|r| crate::resource::alias_of(r as This).is_some())
+}
+
+fn alias_resource(view: &View) -> Option<usize> {
+    match view {
+        View::Shader(r, _) => Some(*r),
+        View::Placed(..) => match crate::descriptor::host::placed_texture(view) {
+            Some(View::Shader(r, _)) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The texture an aliased view shows, for the log: size, format.
+fn alias_label(view: &View) -> String {
+    match alias_resource(view).and_then(|r| crate::resource::host_resource(r as This)) {
+        Some(t) => {
+            // SAFETY: a live resource.
+            let d = unsafe { t.GetDesc() };
+            format!("{}x{}x{} format {} levels {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels)
+        }
+        None => "(no host texture)".into(),
+    }
+}
+
+/// For the frame lines.
+pub(crate) fn list_alias_line(frames: f64) {
+    if !list_alias_exact() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [a, b] = [0, 1].map(|i| LIST_ALIAS[i].swap(0, Ordering::Relaxed) as f64 / f);
+    tracing::info!(
+        "aliased views of new tables (VICTORY_LIST_ALIAS_EXACT=1) per frame: {a:.1} taken as ready made readable again, {b:.1} of them had their copy redone (a stale read without the switch)"
+    );
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {

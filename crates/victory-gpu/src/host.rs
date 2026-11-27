@@ -465,6 +465,21 @@ fn sweep() {
     crate::shadow::card_idle_tick();
 }
 
+/// (Scarlet port: Yaekai/victory-scarlett-3070, `VICTORY_PLANE_NOW=1`, default
+/// off) A depth plane whose twin a list wrote is given the twin's contents
+/// (`HostList::pass_plane`) before the draw or dispatch that next uses it,
+/// not when the list closes: such a use read the plane as it was (their
+/// run-231: the tiled lighting's material-class plane, tested depth-equal,
+/// about 0.84 uses a frame; "lingering purple patches" in their notes).
+pub(crate) fn plane_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_PLANE_NOW=1`) Depth planes given their twin before their use,
+/// for the frame lines.
+pub(crate) static PLANE_NOW_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -1270,6 +1285,11 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (Scarlet port, `VICTORY_PLANE_NOW`) Depth planes used since the last
+    /// draw or dispatch before the pass that gives them their twin's contents
+    /// ([`HostList::twin_use`]): counted, and with `VICTORY_PLANE_NOW=1` the
+    /// pass recorded at once ([`HostList::planes_now`]).
+    plane_late: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -4540,6 +4560,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                plane_late: Mutex::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6907,6 +6928,12 @@ impl HostList {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
+    /// (Scarlet port, `VICTORY_LIST_ALIAS_EXACT`) How many deferred steps the
+    /// list holds: a draw's preparing that adds one did something.
+    pub(crate) fn deferred_steps(&self) -> usize {
+        self.deferred().copies.len()
+    }
+
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
@@ -7093,8 +7120,16 @@ impl HostList {
         // the plane as it was; the pass runs when the list closes
         // (`twins_to_depth`). Counted.
         if copy && !colour && twin.plane.is_some() {
-            u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            // (Scarlet port, `VICTORY_PLANE_NOW=1`) The pass is recorded
+            // before the draw or dispatch that uses the plane
+            // (`crate::draw::State::planes_due`), not when the list closes.
+            // The pass at the list's close stays as well (`twins_to_depth`):
+            // a bind that no `planes_due` follows still gets the plane then.
+            u.late = true;
+            if plane_now() {
+                self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).push((depth.clone(), twin.clone()));
+            }
         }
         drop(twins);
         if copy {
@@ -7107,6 +7142,24 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// (Scarlet port, `VICTORY_PLANE_NOW=1`) The depth planes used before
+    /// their pass since the last call.
+    pub(crate) fn take_plane_late(&self) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)> {
+        let mut late = self.plane_late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() { Vec::new() } else { std::mem::take(&mut *late) }
+    }
+
+    /// (Scarlet port, `VICTORY_PLANE_NOW=1`) Records now the pass that draws
+    /// each plane's twin into the plane (`pass_plane`), which otherwise runs
+    /// when the list closes: the caller sets the title's state on the list
+    /// again (`crate::draw::State::replay`) and binds anew before its draw.
+    pub(crate) fn planes_now(&self, late: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)]) {
+        for (depth, twin) in late {
+            self.pass_plane(depth, twin);
+        }
+        self.changed_something();
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`
@@ -7570,6 +7623,23 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        // (Scarlet port from clankenjoyer/scarlet-fps and MKmajster/victory-fork-8gb,
+        // `VICTORY_GPU_BACK_MAX_KB=n`; unset: every range, as before) A range
+        // over n KiB is not copied back and nothing waits for it; 0 copies
+        // none. What shaders write there stays on the card: only safe for
+        // ranges the title's CPU never reads (their runs: copy-back 21 MB to
+        // 0.6-0.8 MB a frame on CPU-bound PCs).
+        static MOST: OnceLock<Option<usize>> = OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            let most = std::env::var("VICTORY_GPU_BACK_MAX_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+            if let Some(kb) = most {
+                tracing::info!("shader writes of ranges over {kb} KiB are not copied back into title memory (VICTORY_GPU_BACK_MAX_KB)");
+            }
+            most.map(|kb| kb << 10)
+        });
+        if most.is_some_and(|most| len > most || most == 0) {
+            return;
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -9700,6 +9770,7 @@ impl Meter {
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        crate::draw::list_alias_line(frames);
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
@@ -9966,13 +10037,14 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 refused = format!(
-                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass ({} of them given it first, VICTORY_PLANE_NOW=1)",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                     crate::resource::TWINS[0].load(Ordering::Relaxed),
                     crate::resource::TWINS[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[2].load(Ordering::Relaxed)
+                    crate::resource::PLANES[2].load(Ordering::Relaxed),
+                    PLANE_NOW_DONE.load(Ordering::Relaxed)
                 ),
                 making = crate::pipeline::making(),
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
