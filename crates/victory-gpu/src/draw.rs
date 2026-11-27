@@ -198,6 +198,20 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// After the looks of [`RECHECK_FRAMES`], an uploaded texture picked by index
+/// is looked at again every this many frames for as long as its slot holds it
+/// (`VICTORY_HEAP_RECHECK_EVERY=<frames>`, 300 if unset, `0`: never, as
+/// before). Textures were found changed 576 frames after their upload, at
+/// the last look (run fx73); one changed after it kept the bytes of before
+/// for the rest of the run. After fxceless's e4245f3c (black faces).
+fn recheck_every() -> Option<u64> {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_RECHECK_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300)
+    });
+    (every > 0).then_some(every)
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -3263,7 +3277,10 @@ impl State {
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
-                        None => Told::Done(None),
+                        None => match recheck_every() {
+                            Some(every) => Told::Recheck(frame + every, (at, len), print, looks, uploaded),
+                            None => Told::Done(None),
+                        },
                     });
                     continue;
                 }
