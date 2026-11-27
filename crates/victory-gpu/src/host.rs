@@ -460,6 +460,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // Card copies of title buffers no list named for a while, while the
+    // texture queue has no room (`VICTORY_CARD_IDLE_DEMOTE`), and their census.
+    crate::shadow::card_idle_tick();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
