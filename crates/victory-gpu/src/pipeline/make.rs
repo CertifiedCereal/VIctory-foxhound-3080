@@ -312,6 +312,19 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
+/// Whether `p` is made: `Some(whether it has a host pipeline)`; `None` while it is not,
+/// queued for the workers ahead of the early ones (without waiting for it).
+pub(crate) fn made_or_queue(p: &Arc<Pending>) -> Option<bool> {
+    if p.left_out.is_some() {
+        return Some(false);
+    }
+    if let Some(made) = p.made.get() {
+        return Some(made.is_some());
+    }
+    start(p, REQUESTED);
+    None
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.

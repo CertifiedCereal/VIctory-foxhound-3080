@@ -304,6 +304,9 @@ struct Builder {
     off: usize,
     /// No stage runs before this frame.
     rests: u64,
+    /// Its pipelines were queued for the workers because some were not made yet: the
+    /// builder runs from the frame after the one that finds them all made.
+    queued: bool,
 }
 
 #[cfg(windows)]
@@ -312,6 +315,7 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     whole: false,
     off: 0,
     rests: 0,
+    queued: false,
 });
 
 /// Whether `shaders` are a pipeline of the structure builder.
@@ -377,7 +381,52 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    // Its pipelines are made by the workers, not here: made here on a cold driver cache, the
+    // 53 of them held one frame for 30 s and the title's own watchdog wrote to 0 at
+    // +0x23cf683 (run fx66: frame 1672 from 15:31:02.3 to the fault at 15:31:32.6, this
+    // line's "runs" at 15:31:32.1). Until all are made the builder rests, as when a stage
+    // could not be bound ([`builder_rests`]). `VICTORY_BVH_BUILDER_BLOCK=1`: made here, as
+    // before.
+    static BLOCK: OnceLock<bool> = OnceLock::new();
+    let block = *BLOCK.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER_BLOCK").is_some_and(|v| v == "1"));
+    let now = crate::frame::current();
+    let mut missing = Vec::new();
+    if block {
+        missing = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    } else {
+        let mut waiting = 0usize;
+        for p in &b.pipelines {
+            match make::made_or_queue(p) {
+                Some(true) => {}
+                Some(false) => missing.push(make::hashes(p)),
+                None => waiting += 1,
+            }
+        }
+        if missing.is_empty() && waiting > 0 {
+            if !b.queued {
+                tracing::info!(
+                    waiting,
+                    of = b.pipelines.len(),
+                    "the ray-tracing structure builder waits for its pipelines to be made by the workers (VICTORY_BVH_BUILDER_BLOCK=1: made at once)"
+                );
+            }
+            b.queued = true;
+            b.rests = now + 1;
+            return false;
+        }
+        if missing.is_empty() && b.queued {
+            // all made now, partway through a frame: the whole builder from the next one
+            b.off = 0;
+            b.whole = true;
+            b.rests = now + 1;
+            BUILT_AT.store(now + 1, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                pipelines = b.pipelines.len(),
+                "the ray-tracing structure builder runs from the next frame: all of its programs have host pipelines"
+            );
+            return false;
+        }
+    }
     if !missing.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
