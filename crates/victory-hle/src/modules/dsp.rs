@@ -9,11 +9,12 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed: the hardware takes impulse
-//! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! Mono convolutions of 1024-frame blocks, the only kind the title has been
+//! seen to use, are computed here ([`convolve`]): reverb, and the speakers in
+//! the world (TVs, phone calls), whose sound goes through the DSP alone.
+//! `VICTORY_DSP_CONVOLVE=0` turns that off.
+// shortcut: stereo and 512-frame convolutions and the other block transforms
+// are not computed; their outputs are zeros.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -23,6 +24,84 @@ use std::sync::Mutex;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+mod convolve;
+
+/// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: not).
+fn convolve_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+/// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
+/// The hardware's own scaling is not known. With the textbook 1/2048 of the
+/// inverse FFT, TVs and phone calls sounded quiet next to the rest of the
+/// mix; twice that sounded right by ear.
+const GAIN: f32 = 2.0;
+
+fn gain() -> f32 {
+    static GAIN_SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *GAIN_SET.get_or_init(|| {
+        std::env::var("VICTORY_DSP_GAIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(GAIN)
+    })
+}
+
+/// What the computed convolutions cost, in the log every 10 s while they run
+/// (info level, so release builds show it): streams computed and left silent
+/// since the start, blocks, CPU time and the longest block since the last line.
+mod work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    pub(super) static COMPUTED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SILENT: AtomicU64 = AtomicU64::new(0);
+    static BLOCKS: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static AUDIBLE: AtomicU64 = AtomicU64::new(0);
+    static LOUDEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// Milliseconds since `START` of the next line.
+    static NEXT: AtomicU64 = AtomicU64::new(10_000);
+    /// Milliseconds since `START` of the last line (its window's start).
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    const EVERY_MS: u64 = 10_000;
+
+    /// One computed block: what it took, and the loudest sample it wrote.
+    pub(super) fn block(took: Duration, peak: f32) {
+        let start = *START.get_or_init(Instant::now);
+        let ns = took.as_nanos() as u64;
+        BLOCKS.fetch_add(1, Relaxed);
+        NANOS.fetch_add(ns, Relaxed);
+        LONGEST.fetch_max(ns, Relaxed);
+        // -80 dBFS: a block with something to hear.
+        if peak > 1e-4 {
+            AUDIBLE.fetch_add(1, Relaxed);
+        }
+        // Non-negative floats order like their bits.
+        LOUDEST.fetch_max(peak.max(0.0).to_bits(), Relaxed);
+        let now = start.elapsed().as_millis() as u64;
+        let next = NEXT.load(Relaxed);
+        if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let (blocks, ns, longest) = (BLOCKS.swap(0, Relaxed), NANOS.swap(0, Relaxed), LONGEST.swap(0, Relaxed));
+        let (audible, loudest) = (AUDIBLE.swap(0, Relaxed), f32::from_bits(LOUDEST.swap(0, Relaxed)));
+        let window_ms = now.saturating_sub(LAST.swap(now, Relaxed)).max(1) as f64;
+        tracing::info!(
+            "audio DSP convolutions (VICTORY_DSP_CONVOLVE): {} streams computed, {} left silent since the start; \
+             {blocks} blocks in {:.0} s ({audible} with output above -80 dBFS, the loudest {:.1} dBFS), \
+             {:.1} ms of work ({:.2}% of one core), the longest block {} us",
+            COMPUTED.load(Relaxed),
+            SILENT.load(Relaxed),
+            window_ms / 1000.0,
+            20.0 * loudest.max(1e-9).log10(),
+            ns as f64 / 1e6,
+            ns as f64 / 1e6 / window_ms * 100.0,
+            longest / 1000
+        );
+    }
+}
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -62,6 +141,8 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
+    /// Set for a stream whose convolution is computed.
+    convolver: Option<convolve::Convolver>,
 }
 
 /// One block of work.
@@ -148,13 +229,26 @@ pub extern "system" fn XDspActivate(
         return E_INVALIDARG;
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
+    let (ir, ir_floats) = (desc.ir, desc.ir_floats);
+    let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
+        // SAFETY: the title's description says the impulse response holds this many floats.
+        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
+    } else {
+        None
+    };
     tracing::debug!(
         kind,
         options,
         frames,
         channels,
+        ir_floats,
+        computed = convolver.is_some(),
         "audio DSP stream activated"
     );
+    if kind == CONVOLUTION {
+        let counter = if convolver.is_some() { &work::COMPUTED } else { &work::SILENT };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
@@ -174,6 +268,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
+        convolver,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -195,7 +290,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes the command at once: its output block is the convolution where
+/// it is computed, silence otherwise.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -206,8 +302,17 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
-    if !command.output.is_null() {
-        let samples = (stream.frames * stream.channels) as usize;
+    let samples = (stream.frames * stream.channels) as usize;
+    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
+        // SAFETY: the title's input and output buffers each hold one block of the stream.
+        let (input, output) = unsafe {
+            (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
+        };
+        let at = std::time::Instant::now();
+        convolver.process(input, output, command.gains[0] * gain());
+        let took = at.elapsed();
+        work::block(took, output.iter().fold(0f32, |m, &v| m.max(v.abs())));
+    } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
@@ -308,6 +413,36 @@ mod tests {
             XDspActivate(dsp, &transform, &mut status, &mut stream),
             S_OK
         );
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn a_mono_convolution_is_computed() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 1, &mut dsp), S_OK);
+        // a response of one sample, 0.5, two samples late
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let input: Vec<f32> = (0..0x400).map(|i| (i % 7) as f32 / 7.0).collect();
+        let mut output = vec![0f32; 0x400];
+        let command = Command { gains: [1.0, 1.0], input: input.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for n in 2..0x400 {
+            let want = input[n - 2] * 0.5 * gain();
+            assert!((output[n] - want).abs() < 1e-4, "sample {n}: {} vs {want}", output[n]);
+        }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
