@@ -320,6 +320,13 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // Bugs of the title's own (VICTORY_TITLE_FIXES; the audio output lock
+        // a job worker could keep, which stopped every launch with the RAM
+        // at 3200 MT/s about 20 s in).
+        // SAFETY: as above.
+        let done = unsafe { victory_loader::title_fixes::apply(image.base(), size, &victory_loader::title_fixes::FIXES) };
+        let applied = done.iter().filter(|d| **d == victory_loader::title_fixes::Outcome::Applied).count();
+        println!("title fixes    {applied} of {} applied", done.len());
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
