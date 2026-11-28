@@ -363,7 +363,13 @@ pub fn track(
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+        // Where the per-lane form cannot follow the loop, its exact shape
+        // still proves it ([`Tracer::waterfall_shape`]).
+        let proof = t
+            .waterfall(block, &accesses, &reads)
+            .ok()
+            .or_else(|| t.waterfall_shape(block, &accesses, &reads, &loads));
+        if let Some(proof) = proof {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
@@ -660,7 +666,8 @@ impl<'a> Tracer<'a> {
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
+                // (Root constants trace as dynamic terms, dword 0 too.)
+                Some((p, 0)) if self.layout[p].root != RootType::Constants => Sum {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
@@ -2128,6 +2135,213 @@ impl<'a> Tracer<'a> {
         Ok(out)
     }
 
+    /// The console compiler's waterfall over a first-lane table offset, by
+    /// its exact shape, where [`Self::waterfall`] cannot follow the lanes
+    /// (its per-lane form loses the relation of the two lane masks around
+    /// the loop in larger programs). The loop is one block that branches to
+    /// itself with `s_cbranch_execnz`, and holds nothing but:
+    ///
+    /// - `v_readfirstlane_b32 sX, vY` of a value set before the loop, under
+    ///   EXEC as the loop found it;
+    /// - `v_cmpx_eq_u32`/`_i32 exec, sX, vY` of the same two values, without
+    ///   modifiers: EXEC becomes the lanes whose offset is the first lane's;
+    /// - the table loads at those offsets (`loads`), waits and `s_nop`;
+    /// - the accesses that use them, which only read (`buffer_load_*`,
+    ///   `image_load*`, `image_sample*`, `image_gather*`), under that EXEC;
+    /// - `s_andn2_wrexec` of a mask T with itself (EXEC and T become T and
+    ///   not EXEC), then the branch.
+    ///
+    /// And T is EXEC on every entry to the loop: from outside, T's value is
+    /// a move of the very EXEC value the loop starts with; around the back
+    /// edge both are what that one `s_andn2_wrexec` wrote. So each pass
+    /// serves the waiting lanes with the first one's offset, drops exactly
+    /// those, and the loop ends when none waits: every lane makes its own
+    /// access once, with its own entry, which is what the per-lane load
+    /// does.
+    fn waterfall_shape(
+        &self,
+        b: usize,
+        accesses: &[usize],
+        reads: &[Value],
+        loads: &[Site],
+    ) -> Option<Waterfall> {
+        let block = &self.p.blocks[b];
+        let wave64 = self.p.wave64;
+        let halves: &[u8] = if wave64 { &[0, 1] } else { &[0] };
+        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
+            || block.preds.len() != 2
+        {
+            return None;
+        }
+        let back = block.preds.iter().position(|&p| p == b)?;
+        let entry = 1 - back;
+        let (exit, body) = block.insts.split_last()?;
+        if exit.name() != "s_cbranch_execnz" {
+            return None;
+        }
+        let (retry, body) = body.split_last()?;
+        let wrexec = if wave64 {
+            "s_andn2_wrexec_b64"
+        } else {
+            "s_andn2_wrexec_b32"
+        };
+        if retry.name() != wrexec {
+            return None;
+        }
+        // T: the mask the retry reads and writes besides EXEC.
+        let t = retry.writes.iter().find_map(|&(reg, _)| match reg {
+            Reg::S(code) if code != EXEC && code != EXEC + 1 => Some(code),
+            _ => None,
+        })?;
+        let t = t - t % 2 * u8::from(wave64);
+        let phi = |reg: u8| block.phis.iter().find(|p| p.reg == Reg::S(reg));
+        let mut head_exec = Vec::new();
+        for &k in halves {
+            let (pe, pt) = (phi(EXEC + k)?, phi(t + k)?);
+            // Around the back edge: both what the retry wrote, from T as the
+            // loop found it.
+            if pe.args[back] != retry.write(Reg::S(EXEC + k))?
+                || pt.args[back] != retry.write(Reg::S(t + k))?
+                || retry.read(Reg::S(t + k))? != pt.value
+            {
+                return None;
+            }
+            // From outside: T is a move of the EXEC the loop is entered with.
+            let (tb, ti) = self.defs[pt.args[entry].0 as usize]?;
+            let mov = self.inst((tb, ti));
+            let moves = if wave64 { "s_mov_b64" } else { "s_mov_b32" };
+            if mov.name() != moves || mov.read(Reg::S(EXEC + k))? != pe.args[entry] {
+                return None;
+            }
+            head_exec.push(pe.value);
+        }
+        let exec_is = |inst: &Inst, values: &[Value]| {
+            halves
+                .iter()
+                .zip(values)
+                .all(|(&k, &v)| inst.read(Reg::S(EXEC + k)) == Some(v))
+        };
+        let mut out = Waterfall::default();
+        let mut selected: Option<Vec<Value>> = None;
+        // The lane value each first-lane read took, by the read's result.
+        let mut read_from: Vec<(Value, Value)> = Vec::new();
+        for (i, inst) in body.iter().enumerate() {
+            let name = inst.name();
+            let site = (b, i);
+            if name == "s_nop" || name.starts_with("s_waitcnt") {
+                continue;
+            }
+            if name == "v_readfirstlane_b32" {
+                // Before the compares, under the loop's own EXEC.
+                if selected.is_some() || !exec_is(inst, &head_exec) {
+                    return None;
+                }
+                let Fields::Valu(f) = &inst.fields else {
+                    return None;
+                };
+                let Some(&Operand::Vector { reg, .. }) = f.src.first() else {
+                    return None;
+                };
+                let lane = inst.read(Reg::V(reg))?;
+                // Set before the loop: the same in every pass.
+                if self.phis[lane.0 as usize].is_some_and(|(pb, _)| pb == b)
+                    || self.defs[lane.0 as usize].is_some_and(|(db, _)| db == b)
+                {
+                    return None;
+                }
+                let &(_, got) = inst.writes.first()?;
+                read_from.push((got, lane));
+                continue;
+            }
+            if name == "v_cmpx_eq_u32" || name == "v_cmpx_eq_i32" {
+                let Fields::Valu(f) = &inst.fields else {
+                    return None;
+                };
+                if f.abs != 0
+                    || f.neg != 0
+                    || f.opsel != 0
+                    || f.clamp
+                    || f.sdwa.is_some()
+                    || f.dpp.is_some()
+                {
+                    return None;
+                }
+                // Compares narrow EXEC one after another.
+                let before = selected.clone().unwrap_or_else(|| head_exec.clone());
+                if !exec_is(inst, &before) {
+                    return None;
+                }
+                let (Some(a), Some(c)) = (f.src.first(), f.src.get(1)) else {
+                    return None;
+                };
+                let pair = |first: &Operand, own: &Operand| -> Option<Value> {
+                    let (&Operand::Scalar { code, .. }, &Operand::Vector { reg, .. }) =
+                        (first, own)
+                    else {
+                        return None;
+                    };
+                    let x = inst.read(Reg::S(code))?;
+                    let lane = inst.read(Reg::V(reg))?;
+                    read_from
+                        .iter()
+                        .any(|&(got, from)| got == x && from == lane)
+                        .then_some(x)
+                };
+                let x = pair(a, c).or_else(|| pair(c, a))?;
+                let narrowed = halves
+                    .iter()
+                    .map(|&k| inst.write(Reg::S(EXEC + k)))
+                    .collect::<Option<Vec<_>>>()?;
+                selected = Some(narrowed);
+                out.compares.push(site);
+                if !out.reads.contains(&x) {
+                    out.reads.push(x);
+                }
+                continue;
+            }
+            let sel = selected.as_deref()?;
+            if loads.contains(&site) {
+                continue;
+            }
+            let reads_only = name.starts_with("buffer_load")
+                || name.starts_with("image_load")
+                || name.starts_with("image_sample")
+                || name.starts_with("image_gather");
+            if accesses.contains(&i) && reads_only && exec_is(inst, sel) {
+                continue;
+            }
+            return None;
+        }
+        // The retry takes T and not the EXEC the compares left.
+        let sel = selected?;
+        if !exec_is(retry, &sel) {
+            return None;
+        }
+        // Every offset read is one a compare made the lane's own, and every
+        // access was seen.
+        if reads.iter().any(|v| !out.reads.contains(v)) || accesses.iter().any(|&i| i >= body.len())
+        {
+            return None;
+        }
+        // Read nowhere else: made the lane's own, a first-lane value must
+        // not reach code past the loop, which would see the last pass's.
+        for (ob, other) in self.p.blocks.iter().enumerate() {
+            let carried = other
+                .phis
+                .iter()
+                .any(|p| p.args.iter().any(|a| out.reads.contains(a)));
+            let read_there = ob != b
+                && other
+                    .insts
+                    .iter()
+                    .any(|inst| inst.reads.iter().any(|(_, v)| out.reads.contains(v)));
+            if carried || read_there {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
     /// Consecutive dwords of one scalar load.
     fn loaded(&self, words: &[Term]) -> Option<Source> {
         let Term::Value(v0) = words[0] else {
@@ -3058,6 +3272,220 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn root_constant_zero_offsets_tables_and_root_descriptors() {
+        // RootType::Constants dword 0 (s0) as an SMEM soffset and via s_add_u32
+        // on a descriptor table base (s2).
+        let r = track_words(
+            &[
+                0xBE84_0302, // s_mov_b32 s4, s2
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0x0000_0020, // s_load_dwordx4 s[8:11], s[4:5], s0 offset:0x20
+                0x8006_0002, // s_add_u32 s6, s2, s0
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xF408_0303,
+                0xFA00_0040, // s_load_dwordx4 s[12:15], s[6:7], 0x40
+                0xE030_1000,
+                0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+                0xE070_1000,
+                0x8003_0100, // buffer_store_dword v1, v0, s[12:15], 0 offen
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Table, 2, 1)],
+            HwStage::Cs,
+        );
+        let c0 = r.params.iter().find(|p| (p.1, p.2) == (0, 0)).unwrap().0;
+        assert_eq!(
+            r.scalar,
+            [
+                (
+                    (0, 2),
+                    Address {
+                        param: 1,
+                        offset: 0x20,
+                        dynamic: Some(c0),
+                    },
+                ),
+                (
+                    (0, 5),
+                    Address {
+                        param: 1,
+                        offset: 0x40,
+                        dynamic: Some(c0),
+                    },
+                ),
+            ]
+        );
+        assert_eq!(r.descriptors.len(), 2);
+
+        // (Upstream's spilled-user-data case is left out: this tree has no
+        // USER_DATA parameter for user data read back from memory.)
+
+        // RootType::Constants dword 0 as byte offset on RootType::Descriptor
+        // (s_load_dword and global_load_dword), while (dword 0, dword 1) as a
+        // 64-bit pointer still classifies as MEMORY.
+        let desc = track_words(
+            &[
+                0xF400_0101,
+                0x0000_0008, // s_load_dword s4, s[2:3], s0 offset:0x8
+                0x7E02_0200, // v_mov_b32 v1, s0
+                0xDC30_800C,
+                0x0202_0001, // global_load_dword v2, v1, s[2:3] offset:12
+                0x4A06_0290, // v_add_nc_u32 v3, 16, v1
+                0xDC30_8004,
+                0x0402_0003, // global_load_dword v4, v3, s[2:3] offset:4
+                0xF400_0180,
+                0xFA00_0000, // s_load_dword s6, s[0:1], null
+                // (Upstream also reads `global_load_dword v5, v0, s[0:1]` here and
+                // expects title memory; this tree's `address` refuses a VGPR offset
+                // on a pointer held in root constants, with or without this change
+                // ("an address with two computed terms"; before it, "an address from
+                // a root parameter that is no address"), so that read is left out.)
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Descriptor, 2, 2)],
+            HwStage::Cs,
+        );
+        let dc0 = desc.params.iter().find(|p| (p.1, p.2) == (0, 0)).unwrap().0;
+        assert_eq!(
+            desc.scalar,
+            [
+                (
+                    (0, 0),
+                    Address {
+                        param: 1,
+                        offset: 8,
+                        dynamic: Some(dc0),
+                    },
+                ),
+                (
+                    (0, 2),
+                    Address {
+                        param: 1,
+                        offset: 12,
+                        dynamic: Some(dc0),
+                    },
+                ),
+                (
+                    (0, 4),
+                    Address {
+                        param: 1,
+                        offset: 20,
+                        dynamic: Some(dc0),
+                    },
+                ),
+                ((0, 5), at(MEMORY, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn root_constant_zero_offsets_emit_to_dxil() {
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, StageIo, UsedResource};
+
+        let words: &[u32] = &[
+            0xBE86_0302, // s_mov_b32 s6, s2
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203,
+            0x0000_0000, // s_load_dwordx4 s[8:11], s[6:7], s0
+            0x800C_0002, // s_add_u32 s12, s2, s0
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF408_0306,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[12:13], 0x20
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0xDC30_8008,
+            0x0204_0001, // global_load_dword v2, v1, s[4:5] offset:8
+            0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0300, // buffer_load_dword v3, v0, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A04_0702, // v_add_nc_u32 v2, v2, v3
+            0xE070_1000,
+            0x8003_0200, // buffer_store_dword v2, v0, s[12:15], 0 offen
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    slot: 0,
+                    ..param(Constants, 0, 2)
+                },
+                RootParam {
+                    slot: 1,
+                    ..param(Table, 2, 1)
+                },
+                RootParam {
+                    slot: 2,
+                    ..param(Descriptor, 4, 2)
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 2,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let empty = crate::Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: Vec::new(),
+        };
+        let shader = crate::emit::emit(&empty, &native, &p, &st, &io, &res).unwrap();
+        assert!(shader.user_data.contains(&crate::emit::UserData {
+            index: 0,
+            slot: 0,
+            root: Constants,
+            dword: 0,
+        }));
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut shader.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+    }
+
+    #[test]
     fn untraceable_addresses_fail_with_a_reason() {
         let code: Vec<u8> = [0xF408_0001, 0xFA00_0000, S_ENDPGM] // s_load_dwordx4 s[0:3], s[2:3]
             .iter()
@@ -3380,6 +3808,138 @@ pub(crate) mod tests {
         assert_eq!(r.waterfall.compares.len(), 1);
         assert_eq!(r.waterfall.reads.len(), 1);
         assert_eq!(r.waterfall.loads, [load]);
+    }
+
+    /// [`WATERFALL_INDEXED_WAVE32`] as a wave of 64 runs it: EXEC saved
+    /// and the lanes still waiting kept in SGPR pairs, the retry
+    /// `s_andn2_wrexec_b64`.
+    fn waterfall_indexed_wave64() -> Vec<u32> {
+        let mut w = WATERFALL_INDEXED_WAVE32.to_vec();
+        for (from, to) in [
+            (0xBE97_037E, 0xBE96_047E), // s_mov_b64 s[22:23], exec
+            (0xBE95_037E, 0xBE98_047E), // s_mov_b64 s[24:25], exec
+            (0xBE95_4715, 0xBE98_3A18), // s_andn2_wrexec_b64 s[24:25], s[24:25]
+            (0xBEFE_0317, 0xBEFE_0416), // s_mov_b64 exec, s[22:23]
+        ] {
+            let at = word_at(&w, from);
+            w[at] = to;
+        }
+        w
+    }
+
+    #[test]
+    fn the_console_waterfall_over_a_first_lane_offset_is_one_in_a_wave_of_64() {
+        let r = waterfall(&waterfall_indexed_wave64(), true).unwrap();
+        let image = r
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Resource)
+            .unwrap();
+        let Source::Loaded { load, first: 0 } = image.source else {
+            panic!("{:?}", image.source)
+        };
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+        assert_eq!(r.waterfall.loads, [load]);
+    }
+
+    /// [`Tracer::waterfall_shape`] on the one loop of `words`, with what
+    /// [`track`] would hand it: the loop's table loads, its first-lane reads
+    /// and its buffer and image accesses.
+    fn by_shape(words: &[u32], wave64: bool) -> Option<Waterfall> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, wave64, 256).unwrap();
+        let layout = [param(Table, 0, 1), param(Table, 1, 1)];
+        let lanes = lanes(&p);
+        let t = Tracer::new(&p, &layout, HwStage::Cs, lanes.as_ref()).unwrap();
+        let b = (0..p.blocks.len())
+            .find(|&b| matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if taken == b))
+            .unwrap();
+        let insts = &p.blocks[b].insts;
+        let loads: Vec<Site> = (0..insts.len())
+            .filter(|&i| insts[i].name().starts_with("s_load_"))
+            .map(|i| (b, i))
+            .collect();
+        let reads: Vec<Value> = insts
+            .iter()
+            .filter(|i| i.name() == "v_readfirstlane_b32")
+            .filter_map(|i| i.writes.first().map(|w| w.1))
+            .collect();
+        let accesses: Vec<usize> = (0..insts.len())
+            .filter(|&i| {
+                matches!(
+                    insts[i].fields,
+                    Fields::Buffer { .. } | Fields::Image { .. }
+                )
+            })
+            .collect();
+        t.waterfall_shape(b, &accesses, &reads, &loads)
+    }
+
+    /// [`WATERFALL_INDEXED_WAVE32`] or [`waterfall_indexed_wave64`] with
+    /// words replaced.
+    fn indexed_with(wave64: bool, changes: &[(u32, u32)]) -> Vec<u32> {
+        let mut w = if wave64 {
+            waterfall_indexed_wave64()
+        } else {
+            WATERFALL_INDEXED_WAVE32.to_vec()
+        };
+        for &(from, to) in changes {
+            let at = word_at(&w, from);
+            w[at] = to;
+        }
+        w
+    }
+
+    #[test]
+    fn the_console_waterfall_over_a_first_lane_offset_holds_by_its_shape() {
+        for wave64 in [false, true] {
+            let shape = by_shape(&indexed_with(wave64, &[]), wave64)
+                .unwrap_or_else(|| panic!("wave64 {wave64}"));
+            assert_eq!(shape.compares.len(), 1, "wave64 {wave64}");
+            assert_eq!(shape.reads.len(), 1, "wave64 {wave64}");
+        }
+    }
+
+    #[test]
+    fn a_waterfall_loop_with_other_work_in_it_is_none_by_shape() {
+        for wave64 in [false, true] {
+            // s_waitcnt vmcnt(0) in the loop becomes v_mov_b32 v20, v7.
+            let words = indexed_with(wave64, &[(0xBF8C_3F70, 0x7E28_0307)]);
+            assert!(by_shape(&words, wave64).is_none(), "wave64 {wave64}");
+        }
+    }
+
+    #[test]
+    fn a_waterfall_comparing_another_lane_value_is_none_by_shape() {
+        for wave64 in [false, true] {
+            // v_cmpx_eq_u32 exec, s20, v0: the lane's index, not the offset
+            // the first lane's was read from (v7).
+            let words = indexed_with(wave64, &[(0x7DA4_0E14, 0x7DA4_0014)]);
+            assert!(by_shape(&words, wave64).is_none(), "wave64 {wave64}");
+        }
+    }
+
+    #[test]
+    fn a_waterfall_whose_lanes_to_do_are_not_exec_is_none_by_shape() {
+        // The mask of lanes still to do starts as every lane, not EXEC.
+        let words = indexed_with(false, &[(0xBE95_037E, 0xBE95_03C1)]); // s_mov_b32 s21, -1
+        assert!(by_shape(&words, false).is_none());
+        let words = indexed_with(true, &[(0xBE98_047E, 0xBE98_04C1)]); // s_mov_b64 s[24:25], -1
+        assert!(by_shape(&words, true).is_none());
+    }
+
+    #[test]
+    fn a_first_lane_offset_read_after_its_loop_is_none_by_shape() {
+        for wave64 in [false, true] {
+            // The store after the loop becomes v_mov_b32 v20, s20 (the
+            // first lane's offset of the last pass) and s_nop.
+            let words = indexed_with(
+                wave64,
+                &[(0xE070_1000, 0x7E28_0214), (0x800A_0C10, 0xBF80_0000)],
+            );
+            assert!(by_shape(&words, wave64).is_none(), "wave64 {wave64}");
+        }
     }
 
     /// [`WATERFALL_JOINED_WAVE32`] with other sources on each path: lanes
