@@ -10107,7 +10107,15 @@ impl Meter {
                 }
                 if all > 0 || parts[7] > 0 {
                     let [queue, records, prints, ahead, shown, whole, checks, before] = parts;
-                    let [n_frame, n_early, n_bake, t_frame, t_early, t_bake, at_time, at_bytes] = passes;
+                    let [n_frame, n_early, n_bake, t_frame, t_early, t_bake, at_time, at_bytes, n_drain, t_drain] = passes;
+                    if n_drain > 0 {
+                        tracing::info!(
+                            "the pass over textures picked by index, draining the queue in the last 5 seconds \
+                             (VICTORY_TEXTURE_DRAIN_MS): {n_drain} passes at a frame's first draw ({} ms), not in the \
+                             passes' counts below",
+                            t_drain / 1_000_000
+                        );
+                    }
                     tracing::info!(
                         "the pass over textures picked by index, its rest in the last 5 seconds: {queue} ms telling the queue \
                          what came of each slot, {records} ms reading the slots' records, {prints} ms fingerprints after uploads \
