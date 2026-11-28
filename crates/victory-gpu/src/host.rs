@@ -544,7 +544,40 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    release_later(done);
+}
+
+/// Drops what [`bury`] let go on a thread of its own (`victory-release`):
+/// releasing a D3D12 resource is a kernel call, and the landing thread
+/// spent 12-24 ms a frame in `bury` (run su-dsp-on, 3080) while the
+/// submitting thread waited for its landings. After upstream VIctory
+/// 3e10052cb (Marvis). `VICTORY_RELEASE_THREAD=0`: dropped where they
+/// are let go, as before.
+fn release_later(done: Vec<(u64, Retired)>) {
+    type Release = std::sync::mpsc::Sender<Vec<(u64, Retired)>>;
+    static RELEASE: OnceLock<Option<Release>> = OnceLock::new();
+    let release = RELEASE.get_or_init(|| {
+        if std::env::var_os("VICTORY_RELEASE_THREAD").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        match std::thread::Builder::new().name("victory-release".into()).spawn(move || rx.into_iter().for_each(drop)) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread to release host objects on: they are released where they are let go");
+                None
+            }
+        }
+    });
+    match release {
+        // A send fails only when the thread is gone: then it comes back and drops here.
+        Some(tx) => {
+            if let Err(back) = tx.send(done) {
+                drop(back.0);
+            }
+        }
+        None => drop(done),
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

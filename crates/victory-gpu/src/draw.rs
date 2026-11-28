@@ -167,18 +167,18 @@ fn bake_sources_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0"))
 }
 
-/// Resolves the synchronous full-heap texture pass budget before decoration
-/// bakes: when `VICTORY_BAKE_SOURCES` is enabled (the default) and
-/// `VICTORY_BAKE_TEXTURES_MS` is not explicitly set, return `0` so decoration
-/// bakes upload only their own referenced sources instead of stalling for up
-/// to 1,500 ms uploading thousands of unrelated world textures synchronously.
-fn resolve_bake_ms(explicit: Option<u64>, sources_on: bool) -> u64 {
-    match explicit {
-        Some(ms) => ms,
-        None if sources_on => 0,
-        None => 1500,
-    }
+/// The synchronous full-heap texture pass budget before decoration bakes
+/// (`VICTORY_BAKE_TEXTURES_MS`, default [`BAKE_MS`]). Upstream (trustno1 PR
+/// #423) makes it 0 when `VICTORY_BAKE_SOURCES` is on; on this PC that left
+/// the coffee-shop waitress's baked face black in two runs of two (su-bake50-1,
+/// -2 at 50 ms): the exact-sources pass does not bring everything her face
+/// bake reads. Kept from the PR: 0 no longer turns the sources pass off.
+fn resolve_bake_ms(explicit: Option<u64>, _sources_on: bool) -> u64 {
+    explicit.unwrap_or(BAKE_MS)
 }
+
+/// The default of `VICTORY_BAKE_TEXTURES_MS`.
+const BAKE_MS: u64 = 1500;
 
 /// The milliseconds of every frame the pass that uploads textures picked
 /// by index takes before a shader that picks by index has asked for it
@@ -6442,8 +6442,8 @@ mod record_hash_tests {
     }
 
     #[test]
-    fn bake_pass_budget_skips_full_heap_when_sources_on() {
-        assert_eq!(super::resolve_bake_ms(None, true), 0);
+    fn bake_pass_budget_keeps_its_default_with_sources_on() {
+        assert_eq!(super::resolve_bake_ms(None, true), super::BAKE_MS);
         assert_eq!(super::resolve_bake_ms(None, false), 1500);
         assert_eq!(super::resolve_bake_ms(Some(250), true), 250);
         assert_eq!(super::resolve_bake_ms(Some(0), false), 0);
