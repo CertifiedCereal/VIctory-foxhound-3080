@@ -129,6 +129,68 @@ pub fn dump_stacks() {
     }
 }
 
+/// `id` opened, if it is a thread of this process other than the caller's
+/// (an id read from title memory may be stale, or another process's).
+fn open_other_thread(id: u32) -> Option<HANDLE> {
+    use windows_sys::Win32::System::Threading::GetProcessIdOfThread;
+    // SAFETY: plain query.
+    if id == unsafe { GetCurrentThreadId() } {
+        return None;
+    }
+    // SAFETY: opens a thread by id; checked to be ours below.
+    let thread = unsafe {
+        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id)
+    };
+    if thread.is_null() {
+        return None;
+    }
+    // SAFETY: a thread handle we hold.
+    if unsafe { GetProcessIdOfThread(thread) != GetCurrentProcessId() } {
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+        return None;
+    }
+    Some(thread)
+}
+
+/// One thread's frames, its start address and (priority, base, affinity), without printing:
+/// quick enough to take inside a watch loop. Empty frames if it is not another thread of
+/// this process.
+pub fn capture_thread(id: u32) -> (Vec<u64>, usize, (i32, i32, usize)) {
+    let Some(thread) = open_other_thread(id) else {
+        return (Vec::new(), 0, (0, 0, 0));
+    };
+    let (frames, info) = frames_of(thread);
+    let start = start_of(thread);
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+    (frames, start, info)
+}
+
+/// `module+rva` for an address, as the stack dumps print it.
+pub fn locate_address(address: usize) -> String {
+    locate(address)
+}
+
+/// Prints one thread's stack to stderr, under `why` (see [`dump_stacks`]).
+pub fn dump_thread_stack(id: u32, why: &str) {
+    let Some(thread) = open_other_thread(id) else {
+        eprintln!("VIctory: {why}: thread {id} is not another thread of this process");
+        return;
+    };
+    let (frames, (priority, base, affinity)) = frames_of(thread);
+    eprintln!(
+        "VIctory: {why}: thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
+        name_of(thread),
+        locate(start_of(thread))
+    );
+    for (i, pc) in frames.into_iter().enumerate() {
+        eprintln!("    #{i:<2} {}", locate(pc as usize));
+    }
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);

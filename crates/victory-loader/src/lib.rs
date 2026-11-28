@@ -52,7 +52,7 @@ pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(windows)]
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use stacks::{capture_thread, dump_stacks, dump_stacks_on_schedule, dump_thread_stack, locate_address};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
