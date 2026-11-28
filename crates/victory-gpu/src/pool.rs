@@ -1022,6 +1022,9 @@ unsafe fn place(
         {
             crate::host::name(h, || "slab of small textures (2 MiB)".into());
         }
+        if let Some(h) = &heap {
+            crate::priority::hot(device, h, crate::priority::Hot::Block, block_bytes);
+        }
         heap
     })?;
     let mut made: Option<ID3D12Resource> = None;

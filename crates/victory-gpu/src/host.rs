@@ -456,6 +456,7 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::priority::line(now);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -4998,8 +4999,10 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = self.uav_buffer(bytes)?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
+                crate::priority::hot(&self.device, &before, crate::priority::Hot::Copy, bytes);
                 Some(before)
             }) {
                 whole.push(shadow.clone());

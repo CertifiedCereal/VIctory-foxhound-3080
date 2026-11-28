@@ -510,6 +510,7 @@ fn twin_texture(
         return None;
     };
     let _ = crate::host::resident(&host.device, &texture);
+    crate::priority::hot_texture(&host.device, &texture, crate::priority::Hot::Target);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -571,6 +572,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             let _ = crate::host::resident(&host.device, &texture);
+            crate::priority::hot_texture(&host.device, &texture, crate::priority::Hot::Target);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -3028,6 +3030,11 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // What the title draws to or writes: read and written every frame.
+        // (A reserved texture has no memory of its own to give a priority.)
+        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+            crate::priority::hot_texture(&host.device, t, crate::priority::Hot::Target);
+        }
     }
     texture
 }
