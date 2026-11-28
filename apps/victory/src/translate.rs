@@ -252,6 +252,10 @@ pub fn run(
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
     victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    // `VICTORY_ATOMIC_SUB_LOOP=1`: atomic subtractions on group memory as
+    // compare-exchange loops, as a run on an NVIDIA card writes them
+    // (`victory_gpu::shader_cache::atomic_sub_setting`); off otherwise here.
+    victory_shader::emit::set_atomic_sub_loops(std::env::var_os("VICTORY_ATOMIC_SUB_LOOP").is_some_and(|v| v == "1"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

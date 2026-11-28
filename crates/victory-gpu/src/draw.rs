@@ -156,8 +156,70 @@ thread_local! {
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
-    /// pass's own per frame.
-    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// pass's own per frame, and which run it is.
+    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, PassKind)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Which run of the pass over textures picked by index [`PASS_BUDGET`] is
+/// set for (none set: the frame's own, from [`State::heap_buffers`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PassKind {
+    /// At the frame's first draw ([`early_budgets`]).
+    Early,
+    /// Just before a draw of the title's decoration bake: what it uploads
+    /// must be there for that draw, whatever the card's room
+    /// (`required` in [`State::heap_textures`]).
+    Bake,
+    /// At the frame's first draw while the queue is behind
+    /// ([`drain_budget`]), on the bake's own upload list.
+    Drain,
+}
+
+/// The milliseconds a frame's first draw may give the pass over textures
+/// picked by index while the queue is behind, and how many slots due make it
+/// behind (`VICTORY_TEXTURE_DRAIN_MS`, 0: never, as before;
+/// `VICTORY_TEXTURE_DRAIN_DUE`, 1024).
+///
+/// Why: before every draw of the title's decoration bake the pass ran with
+/// a budget of 1,500 ms a frame (`VICTORY_BAKE_TEXTURES_MS`), and that pass
+/// was, as it turned out, what kept the queue served while the world loads.
+/// With the budget at 50 ms (su-bake50-1, -2) the bakes' own sources were all
+/// brought (`bring_bake_sources`, failed=0), but the queue stood at 18,000 to
+/// 22,000 slots due from +65 s to +130 s, the oldest written 400-650 frames
+/// before, against under 6,000 and under 60 frames with 500 or 1,500 ms
+/// (su-p1bake500, su-ctl-b, -c); by +101 s 26,000 textures (1.8 GB) were up
+/// against 65,000-69,000 (5.1-5.3 GB), and the coffee-shop waitress was
+/// drawn with no face (and in one run no shirt): her textures had not been
+/// uploaded yet. The frame's passes upload a texture for about 1 ms of the
+/// recording thread, the pass on the bake's own list (no show-after, no
+/// upload ahead, published when its list has run) for 0.2-0.3 ms.
+///
+/// So with this set, that pass runs at the frame's first draw while the
+/// queue is behind, within these milliseconds of the frame, in place of the
+/// early one: the queue is served at the rate the pass before bakes served
+/// it, without waiting for a bake and without a second and a half at once.
+/// Meant to be paired with a small `VICTORY_BAKE_TEXTURES_MS` (0 or 50): the
+/// bakes' own sources are still brought before each of them.
+fn drain_budget() -> (u64, u64) {
+    static DRAIN: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *DRAIN.get_or_init(|| {
+        let parse = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let drain = (parse("VICTORY_TEXTURE_DRAIN_MS").unwrap_or(0), parse("VICTORY_TEXTURE_DRAIN_DUE").unwrap_or(1024));
+        if drain.0 > 0 {
+            tracing::info!(
+                ms = drain.0,
+                due_at_least = drain.1,
+                "the pass over textures picked by index drains the queue at a frame's first draw while it is behind (VICTORY_TEXTURE_DRAIN_MS=0: not)"
+            );
+        }
+        drain
+    })
+}
+
+/// Whether a frame's first draw drains the queue ([`drain_budget`]): `ms`
+/// given, and `due` (slots due at the last pass) at least `at_least`.
+fn drain_now(ms: u64, at_least: u64, due: u64) -> bool {
+    ms > 0 && due >= at_least.max(1)
 }
 
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
@@ -334,6 +396,45 @@ fn note_bake_sources(frame: u64, n: [u64; BAKE_SOURCE_COUNTS]) {
             failed = all[8],
             "decoration bakes' sources, since the start"
         );
+    }
+}
+
+/// Says, once for each pipeline, the shaders of a draw taken for the title's
+/// decoration bake ([`State::is_bake_draw`]: by its shaders' hashes, or by
+/// its targets alone), and, at the first 32 bakes drawn while the queue of
+/// textures picked by index is behind (1,024 slots due or more at the last
+/// pass) and every 256th after, how far behind it is: what such a bake reads
+/// that [`State::bake_sources`] does not find, it reads as the queue left it.
+fn note_bake_draw(p: &HostPipeline, frame: u64, pass_ms: u64) {
+    static NAMED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    let new = NAMED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(p.name.clone());
+    if new {
+        let by_shaders = p.stages.iter().any(|s| {
+            let h = s.shader.hash.as_str();
+            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+        });
+        tracing::info!(
+            frame,
+            known_by = if by_shaders { "its shaders" } else { "its targets (4 or more square ones, no depth)" },
+            shaders = %p.name,
+            "a pipeline drawn as the title's decoration bake"
+        );
+    }
+    let [_, due, _, _, oldest, _] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if due >= 1024 {
+        static BEHIND: AtomicU64 = AtomicU64::new(0);
+        let n = BEHIND.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_multiple_of(256) {
+            tracing::info!(
+                frame,
+                bakes_so = n,
+                due_at_the_last_pass = due,
+                oldest_due_written_frames_before = oldest,
+                pass_before_bakes_ms = pass_ms,
+                shaders = %p.name,
+                "a decoration bake drawn while the queue of textures picked by index is behind: its sources are brought first, anything else it reads is as the queue left it"
+            );
+        }
     }
 }
 
@@ -1189,9 +1290,10 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 
 /// Passes since the last 5-second line by kind (the frame's, from
 /// [`State::heap_buffers`]; the early one at a frame's first draw; before a
-/// bake draw), their loops' nanoseconds by kind, and the passes that stopped
-/// at their time and at their bytes.
-pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// bake draw), their loops' nanoseconds by kind, the passes that stopped
+/// at their time and at their bytes, and the passes that drained the queue
+/// ([`drain_budget`]) and their nanoseconds.
+pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -2971,8 +3073,9 @@ impl State {
     /// never submit a bake draw ahead of its texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
+        let (drain_ms, drain_due) = drain_budget();
         let bake_active = bake_ms > 0 || bake_sources_on();
-        if compute || (early_ms == 0 && !bake_active) {
+        if compute || (early_ms == 0 && !bake_active && drain_ms == 0) {
             return;
         }
         let is_bake = bake_active && self.is_bake_draw(p);
@@ -2985,7 +3088,10 @@ impl State {
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
-        if !is_bake && !(first && early_ms > 0) {
+        // The queue behind at the frame's first draw: drained here, on the
+        // bake's own list ([`drain_budget`]).
+        let drain = first && drain_now(drain_ms, drain_due, HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed));
+        if !is_bake && !(first && (early_ms > 0 || drain)) {
             return;
         }
         let Some(heap) = self
@@ -3002,23 +3108,19 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
-            let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
-            let gpu = crate::host::host();
-            if bake_slot.is_none()
-                && let Some(gpu) = gpu
-            {
-                match gpu.new_list() {
-                    Ok(upload_list) => *bake_slot = Some(BakeList(upload_list)),
-                    Err(e) => tracing::warn!(error = %e, "no host list for synchronous bake uploads"),
-                }
-            }
+            note_bake_draw(p, frame, bake_ms);
             let exact = bake_exact();
-            if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
-                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+            let ran = self.on_bake_list(host, |bake_list, sync| {
                 crate::texture::BAKING.set(exact);
-                self.flush_for_bake(bake_list, host, Some(&mut sync));
+                self.flush_for_bake(bake_list, host, Some(&mut *sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                let run_pass = left > 0
+                // With no budget of its own left, a bake that is the frame's
+                // first draw drains the queue here when it is behind.
+                let (budget, kind) = match (left, drain) {
+                    (0, true) => (drain_ms, PassKind::Drain),
+                    _ => (left, PassKind::Bake),
+                };
+                let run_pass = budget > 0
                     && (first
                         || !exact
                         || {
@@ -3027,44 +3129,36 @@ impl State {
                         });
                 let mut served = false;
                 if run_pass {
-                    let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_power_of_two() {
-                        let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
-                        tracing::info!(
-                            frame,
-                            bakes = n,
-                            queued_at_the_last_pass = slots,
-                            due_at_the_last_pass = due,
-                            uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
-                            "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
-                        );
+                    if kind == PassKind::Bake {
+                        let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+                            tracing::info!(
+                                frame,
+                                bakes = n,
+                                queued_at_the_last_pass = slots,
+                                due_at_the_last_pass = due,
+                                uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
+                                "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
+                            );
+                        }
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
-                    PASS_BUDGET.set(Some((left, 2 << 30, true)));
-                    served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    PASS_BUDGET.set(Some((budget, 2 << 30, kind)));
+                    served = self.heap_textures(bake_list, heap, host, Some(&mut *sync));
                     PASS_BUDGET.set(None);
                 }
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, sync) {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
-                if bake_list.has_recorded_work() {
-                    bake_list.close();
-                    gpu.execute_sync_internal(bake_list);
-                    bake_list.reset();
-                } else if !sync.publish.is_empty() {
-                    crate::host::settle_for_fence();
-                }
-                for (index, handle, key) in sync.publish {
-                    let _ = host.publish_uploaded_slot(index, handle, key);
-                }
-                host.texture_views_remade();
-                host.texture_slots_flip();
-                drop(sync.keep);
-                if run_pass && served && exact {
+                run_pass && served
+            });
+            if let Some(served_all) = ran {
+                if served_all && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -3085,12 +3179,25 @@ impl State {
                 }
             }
             EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed);
-            PASS_BUDGET.set(Some((left, 2 << 30, true)));
+            PASS_BUDGET.set(Some((left, 2 << 30, PassKind::Bake)));
             crate::texture::BAKING.set(exact);
             let _ = self.heap_textures(list, heap, host, None);
             crate::texture::BAKING.set(false);
             PASS_BUDGET.set(None);
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+            return;
+        }
+        // The queue behind: the pass as before a bake (on the bake's own
+        // list, published when it has run), in place of the early one.
+        if drain
+            && self
+                .on_bake_list(host, |bake_list, sync| {
+                    PASS_BUDGET.set(Some((drain_ms, 2 << 30, PassKind::Drain)));
+                    let _ = self.heap_textures(bake_list, heap, host, Some(sync));
+                    PASS_BUDGET.set(None);
+                })
+                .is_some()
+        {
             return;
         }
         let budget = if first && early_ms > 0 {
@@ -3099,9 +3206,50 @@ impl State {
             return;
         };
         EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
-        PASS_BUDGET.set(Some((budget.0, budget.1, false)));
+        PASS_BUDGET.set(Some((budget.0, budget.1, PassKind::Early)));
         let _ = self.heap_textures(list, heap, host, None);
         PASS_BUDGET.set(None);
+    }
+
+    /// Runs `record` on the bake's own upload list ([`BAKE_UPLOAD`], made on
+    /// first use), then that list, waited for, and then shows the slots
+    /// `record` left in its [`BakeSync`]: a slot shows its upload only once
+    /// that has run, so no list sent from another thread meanwhile samples
+    /// it early. `None`: no host list could be had (nothing was run).
+    fn on_bake_list<R>(
+        &self,
+        host: &crate::descriptor::host::HostHeap,
+        record: impl FnOnce(&HostList, &mut BakeSync) -> R,
+    ) -> Option<R> {
+        let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = crate::host::host();
+        if bake_slot.is_none()
+            && let Some(gpu) = gpu
+        {
+            match gpu.new_list() {
+                Ok(upload_list) => *bake_slot = Some(BakeList(upload_list)),
+                Err(e) => tracing::warn!(error = %e, "no host list for synchronous bake uploads"),
+            }
+        }
+        let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) else {
+            return None;
+        };
+        let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+        let out = record(bake_list, &mut sync);
+        if bake_list.has_recorded_work() {
+            bake_list.close();
+            gpu.execute_sync_internal(bake_list);
+            bake_list.reset();
+        } else if !sync.publish.is_empty() {
+            crate::host::settle_for_fence();
+        }
+        for (index, handle, key) in sync.publish {
+            let _ = host.publish_uploaded_slot(index, handle, key);
+        }
+        host.texture_views_remade();
+        host.texture_slots_flip();
+        drop(sync.keep);
+        Some(out)
     }
 
     /// The queue's side of the card accounting line
@@ -3422,7 +3570,7 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, kind)| kind == PassKind::Bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
@@ -3510,13 +3658,15 @@ impl State {
 
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
-        // The frame's pass, the early one, or the one before a bake.
+        // The frame's pass, the early one, the one before a bake, or one
+        // draining the queue (counted apart: [`HEAP_TEXTURE_PASSES`] 8, 9).
         let kind = match PASS_BUDGET.get() {
             None => 0,
-            Some((_, _, false)) => 1,
-            Some((_, _, true)) => 2,
+            Some((_, _, PassKind::Early)) => 1,
+            Some((_, _, PassKind::Bake)) => 2,
+            Some((_, _, PassKind::Drain)) => 3,
         };
-        HEAP_TEXTURE_PASSES[kind].fetch_add(1, Ordering::Relaxed);
+        HEAP_TEXTURE_PASSES[if kind == 3 { 8 } else { kind }].fetch_add(1, Ordering::Relaxed);
         if sync.is_none() {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
@@ -3962,7 +4112,7 @@ impl State {
         }
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
-        HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
+        HEAP_TEXTURE_PASSES[if kind == 3 { 9 } else { 3 + kind }].fetch_add(took, Ordering::Relaxed);
         served
     }
 
@@ -6447,5 +6597,18 @@ mod record_hash_tests {
         assert_eq!(super::resolve_bake_ms(None, false), 1500);
         assert_eq!(super::resolve_bake_ms(Some(250), true), 250);
         assert_eq!(super::resolve_bake_ms(Some(0), false), 0);
+    }
+
+    #[test]
+    fn the_queue_is_drained_only_with_a_budget_and_a_backlog() {
+        // Off (no budget): never, whatever is due.
+        assert!(!super::drain_now(0, 1024, 50_000));
+        // A budget: from the count due on.
+        assert!(!super::drain_now(100, 1024, 1023));
+        assert!(super::drain_now(100, 1024, 1024));
+        assert!(super::drain_now(100, 1024, 20_000));
+        // A threshold of 0 means at least one slot due, not every frame.
+        assert!(!super::drain_now(100, 0, 0));
+        assert!(super::drain_now(100, 0, 1));
     }
 }

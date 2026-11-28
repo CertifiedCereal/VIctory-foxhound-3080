@@ -219,6 +219,56 @@ fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     eprintln!("ran on the hardware device: the sum {:#x} of the console's tree", tree[0]);
 }
 
+#[test]
+fn a_later_half_wave_exchange_preserves_an_earlier_unread_result() {
+    let mut words = vec![
+        0xD760_000E, 0x0001_0B00, // v_readlane_b32 s14, v0, 5
+        0xD760_000F, 0x0001_5100, // v_readlane_b32 s15, v0, 40
+        0x7E0E_0300,              // v_mov_b32 v7, v0
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend([
+        0x7E04_020E, 0x7E06_020F, 0x7E08_0207, // s14, s15 and s7 to v2..v4
+        0x341E_0084,                          // v_lshlrev_b32 v15, 4, v0
+    ]);
+    for (i, reg) in [2, 3, 4, 0].into_iter().enumerate() {
+        // Store each result at this lane's 16-byte output record.
+        words.extend([0xE070_1000 | (4 * i as u32), 0x8002_000F | (reg << 8)]);
+    }
+    let native = native(&words);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let shader = lowered(&native, &p, &HashSet::new()).unwrap();
+    let Some(text) = super::tests::dump_dxil(&shader.dxil) else {
+        eprintln!("no DXC disassembler");
+        return;
+    };
+    // This group contains one logical wave and the guest declares no LDS. Each
+    // broadcast uses word zero; the reduction writes the two partial results
+    // to words zero and one. Take the arrays from the actual DXIL pointers.
+    let mut arrays = std::collections::HashMap::new();
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let Some((op, pointer)) = line.split_once("addrspace(3)* ") else { continue };
+        let pointer = pointer.split(',').next().unwrap();
+        if let Some((result, _)) = op.split_once(" = getelementptr ") {
+            arrays.insert(result, pointer);
+        } else if op.starts_with("store i32 %") {
+            writes.push(arrays[pointer]);
+        } else if op.contains(" = load i32, ") {
+            reads.push(arrays[pointer]);
+        }
+    }
+    let [first, second, reduction] = writes[..] else { panic!("exchange stores: {writes:?}") };
+    let [a, b, lo, hi] = reads[..] else { panic!("exchange loads: {reads:?}") };
+    // Fault injection: issue all three sites' writes before reading any site.
+    let mut lds = std::collections::HashMap::new();
+    for (location, value) in [((first, 0), 5), ((second, 0), 40), ((reduction, 0), 31), ((reduction, 1), 63)] {
+        lds.insert(location, value);
+    }
+    assert_eq!([lds[&(a, 0)], lds[&(b, 0)], lds[&(lo, 0)], lds[&(hi, 1)]], [5, 40, 31, 63]);
+}
+
 /// "Some lane is left" of a mask operation as a number: an upscaler's programs wait for
 /// other groups in a loop that ends when every lane saw its flag, or after enough rounds:
 /// both tests become -1 or 0 and SCC of `timeout | ~waiting` ends it.
@@ -292,6 +342,12 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
 /// Dword 0 of the UAV after `shader` ran with root constants `constants`; none without a
 /// device that takes it.
 fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
+    dispatched_words(shader, constants, 1).map(|words| words[0])
+}
+
+/// The first `dwords` dwords of the UAV after `shader` ran with root constants `constants`;
+/// none without a device that takes it.
+fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Option<Vec<u32>> {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
@@ -316,13 +372,13 @@ fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
             &pso,
             &Dispatch {
                 roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUav(1)],
+                views: &[View::RawUav(dwords)],
                 samplers: &[],
                 groups: [1, 1, 1],
             },
         )
         .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    Some(out[0][0])
+    Some(out[0][..dwords as usize].to_vec())
 }
 
 /// The same sum inside `if (t >= s0) { ... }` on a host of 64-lane waves: the lanes below s0
@@ -613,6 +669,43 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
         )
         .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
     Some(out[0][0])
+}
+
+/// A 64-bit mask the program does not track, read as a number by a select, in a console wave of
+/// 64 that runs as two host waves of 32 (the DPP move makes it take the console's lanes, so the
+/// halves form): `v_cndmask_b32` reads s[2:3] (root constants), so each lane takes its own bit of
+/// it, lanes 32-63 the high dword's. Their host lane numbers are 0-31 in the second host wave, so
+/// they must be numbered by their console lane, not by the host lane.
+#[test]
+fn lanes_past_32_take_the_high_dword_of_a_mask_held_as_a_number() {
+    let words = [
+        0x7E0E_02FA,
+        0xFFFF_B100, // v_mov_b32_dpp v7, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+        0xD501_0005,
+        0x0009_0280, // v_cndmask_b32 v5, 0, 1, s[2:3]
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0xE070_1000,
+        0x8002_0506, // buffer_store_dword v5, v6, s[8:11], 0 offen
+    ];
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered_on(&native, &p, &HashSet::new(), 32).expect("lower");
+    for (lo, hi) in [(0x5555_0F0F, 0xA0F0_1234), (u32::MAX, 0), (0, u32::MAX)] {
+        let Some(out) = dispatched_words(&shader, &[0, 0, lo, hi], 64) else {
+            return;
+        };
+        for lane in 0..64u32 {
+            let bit = if lane < 32 {
+                (lo >> lane) & 1
+            } else {
+                (hi >> (lane - 32)) & 1
+            };
+            assert_eq!(
+                out[lane as usize], bit,
+                "lane {lane} of the mask {hi:08x}{lo:08x}"
+            );
+        }
+    }
 }
 
 /// A 32-lane console wave. A register holds a lane mask on one path (the lanes below s0)
@@ -1009,4 +1102,96 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
         eprintln!("the old rounding on this device: {written} of 64 dwords written");
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
+}
+
+// ---- a lane read inside a whole-wave section of a value from before it ----
+
+mod lane_read_in_a_section {
+    use super::*;
+
+    // Operands as the hardware numbers them (DexNom's wave64_tests): SGPR n is n, EXEC 126,
+    // an inline integer n 128 + n (-1: 193), VGPR n (as vsrc1) n.
+    const EXEC: u32 = 126;
+
+    const fn k(n: u32) -> u32 {
+        128 + n
+    }
+
+    const fn sop1(op: u32, sdst: u32, src0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | src0
+    }
+
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+
+    const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        op << 25 | vdst << 17 | vsrc1 << 9 | src0
+    }
+
+    /// `buffer_store_dword v<data>, v<addr>, s[8:11], 0 offen offset:<offset>`
+    const fn store(data: u32, addr: u32, offset: u32) -> [u32; 2] {
+        [0xE070_1000 | offset, 0x8002_0000 | data << 8 | addr]
+    }
+
+
+    /// One console wave of 64 threads: inside a whole-wave section, lane 3 of v1 = t + 1, set
+    /// before the section, read to s14 and stored by every thread to its dword (4 every thread).
+    /// The section's simulation knows v1 only as each lane's own value, not lane 3's: it may not
+    /// give s14 as each lane's v1. Each form that takes the program stores what the console does.
+    /// (DexNom 898fc6d99; this tree has no paired form, so the forms are 64-lane waves and the
+    /// one emit chooses for 32-lane waves.)
+    #[test]
+    fn a_lane_read_in_a_section_of_a_value_from_before_it_is_that_lane() {
+        let w = [
+            vop2(0x25, 1, k(1), 0), // v_add_nc_u32 v1, 1, v0
+            sop1(0x25, 12, k(65)),  // s_or_saveexec_b64 s[12:13], -1
+            0xD760_000E,
+            0x0001_0701,             // v_readlane_b32 s14, v1, 3
+            sop1(0x04, EXEC, 12),    // s_mov_b64 exec, s[12:13]
+            vop1(0x01, 3, 14),       // v_mov_b32 v3, s14
+            vop2(0x1A, 15, k(2), 0), // v_lshlrev_b32 v15, 2, v0
+            store(3, 15, 0)[0],
+            store(3, 15, 0)[1],
+        ];
+        let native = native(&w);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::emit::Container::parse(&bytes).expect("container");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let narrow = crate::emit::emit(&c, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let wide = lowered_on(&native, &p, &HashSet::new(), 64);
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (shader, form) in [(wide, "64-lane waves"), (narrow, "the form emit chooses")] {
+            let Ok(shader) = shader else {
+                eprintln!("{form}: not translated");
+                continue;
+            };
+            match run_lane_read_once(false, &shader, 64) {
+                Some(got) => assert!(got.iter().all(|&x| x == 4), "{form}: {got:?}, the console's 4 in every thread"),
+                None => eprintln!("no device that takes {form}; not run"),
+            }
+        }
+    }
+
+    /// `shader` on WARP or the hardware device: one group, zero root constants, a raw UAV of
+    /// `dwords` zeroed dwords, which come back; None (and a line) without a device that takes it.
+    fn run_lane_read_once(warp: bool, shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
+        let host = Host::new(warp).map_err(|e| eprintln!("device: {e}")).ok()?;
+        let (root, pso) = host.compute_pipeline(shader).map_err(|e| eprintln!("pipeline: {e}")).ok()?;
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let mut out = host
+            .dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(dwords)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            })
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        Some(out.swap_remove(0))
+    }
 }
