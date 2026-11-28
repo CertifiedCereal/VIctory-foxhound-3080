@@ -2275,6 +2275,24 @@ fn wc_bar() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
 }
 
+/// The smallest title buffer [`wc_bar`] puts in card memory the CPU maps, in
+/// bytes (`VICTORY_WC_BAR_MIN_KB`; unset: [`wc_no_back_min`], 0: all). What
+/// shaders write in such a copy never comes back to title memory, whatever its
+/// size, so small ones the title reads back (exposure, sun visibility) went
+/// stale with every buffer taken: run su-rb-wc-20261127-2214-1 (RTX 3080, ReBAR
+/// on) had Lucia's face black, a stretched spike over it and the cell without
+/// sunlight, and ~900 fewer draws a frame. Smaller buffers keep their two
+/// sides and the write-back, as [`wc_no_back_min`] does for the others.
+fn wc_bar_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_BAR_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or_else(wc_no_back_min, |kb| kb * 1024)
+    })
+}
+
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -5317,6 +5335,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
         if wc_bar()
+            && len as u64 >= wc_bar_min()
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
