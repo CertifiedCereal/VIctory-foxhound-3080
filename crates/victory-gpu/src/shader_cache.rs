@@ -108,6 +108,14 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // So are the slot stamps (`victory_shader::emit::slot_stamps`,
+        // `VICTORY_SLOT_STAMPS=1`): only while they are on, so that the
+        // translations cached without them (every tree before memstack2)
+        // are still served without them.
+        if victory_shader::emit::slot_stamps() {
+            bytes.extend_from_slice(b"VICTORY_SLOT_STAMPS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

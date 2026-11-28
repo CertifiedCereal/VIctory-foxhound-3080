@@ -1109,6 +1109,9 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        // The memory line's thread (`VICTORY_MEMORY_LINE_S`), which waits
+        // its first period before it asks for the host.
+        crate::memline::start();
         Ok(Host {
             device,
             queue,
@@ -1348,7 +1351,10 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// The allocator, and when it was made ([`coarse_ms`]): taken anew at a
+    /// reset once it is older than [`allocator_trim_ms`] (an allocator keeps
+    /// the memory of the most its list ever recorded).
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1432,6 +1438,68 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// How old a host list's allocator may be at a reset before it is replaced
+/// by a new one, in milliseconds (`VICTORY_ALLOCATOR_TRIM_S=<s>`, 5 at
+/// least; unset: never, as before).
+///
+/// A D3D12 command allocator keeps the memory of the largest recording it
+/// ever held: a reset makes it reusable, it never gives it back. On NVIDIA
+/// that is command memory charged to the process (skornuta measured 300
+/// allocators with a 4,000-command list each at 459 MB, victory-memory-stack
+/// 0005), and our host lists alive are many (1,489 in fx91, "private bytes
+/// grew 5,826 MB while lists were made"). A list whose allocator was sized
+/// by a burst (a load, a cutscene's first frames) keeps that for the run.
+/// With the switch, a list reset with an allocator older than this takes a
+/// new allocator, which grows only to what the list records from now on,
+/// and the old one is released at once: a reset comes only after every
+/// submission of the list has run, so nothing of the card's reads it. A new
+/// allocator costs some tens of microseconds, once per list per period.
+///
+/// (Port of the idea of skornuta/victory-fork ac2c1ee2, victory-memory-stack
+/// 0013, `VICTORY_ALLOCATOR_TRIM`, which swaps them at the same point; here
+/// with our list's allocator behind a lock of its own, which only the
+/// reset takes. Preludes are not renewed: `VICTORY_PRELUDE_POOL` shares
+/// them.)
+fn allocator_trim_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let s = std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().and_then(|v| v.trim().parse::<u64>().ok())?;
+        tracing::info!(s = s.max(5), "host lists take a new allocator at a reset once theirs is this old (VICTORY_ALLOCATOR_TRIM_S)");
+        Some(s.max(5) * 1000)
+    })
+}
+
+/// Host list allocators replaced by new ones ([`allocator_trim_ms`]) since
+/// the start, and those whose new one could not be made (the old one kept).
+pub(crate) static ALLOCATORS_RENEWED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`allocator_trim_ms`]: `held` (a host list's allocator and its birth)
+/// becomes a new allocator if it is old enough. Only where the list's
+/// submissions have all run (its reset).
+fn renew_allocator(held: &mut (ID3D12CommandAllocator, u64)) {
+    let Some(most) = allocator_trim_ms() else {
+        return;
+    };
+    let now = coarse_ms();
+    if now.saturating_sub(held.1) < most {
+        return;
+    }
+    // SAFETY: plain object creation.
+    let made = host().map(|h| unsafe { h.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) });
+    match made {
+        Some(Ok(fresh)) => {
+            // The old one goes here: every list recorded with it has run.
+            *held = (fresh, now);
+            ALLOCATORS_RENEWED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            // Tried again a period later.
+            held.1 = now;
+            ALLOCATORS_RENEWED[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
 /// `VICTORY_FRESH_OPEN=0`: closed at once and reset again, as before). What
@@ -1501,6 +1569,11 @@ unsafe impl Send for Pooled {}
 
 /// The idle preludes of the shared pool ([`prelude_pool`]).
 static PRELUDES: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
+
+/// For the memory line (`crate::memline`): preludes idle in the shared pool.
+pub(crate) fn preludes_pooled() -> u64 {
+    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
 
 /// Gives a pooled prelude back to [`PRELUDES`] when dropped ([`retire`]
 /// drops it once the submissions running at its recording have finished).
@@ -4655,7 +4728,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, coarse_ms())),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -7009,12 +7082,10 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            renew_allocator(&mut allocator);
             // SAFETY: the list is not executing.
-            let reset = unsafe {
-                self.allocator
-                    .Reset()
-                    .and_then(|()| self.list.Reset(&self.allocator, None))
-            };
+            let reset = unsafe { allocator.0.Reset().and_then(|()| self.list.Reset(&allocator.0, None)) };
             if let Err(e) = reset {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
@@ -9673,6 +9744,11 @@ impl Host {
         {
             crate::book::made(b, || "an upload buffer".into());
         }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memtel::track(b, crate::memtel::UPLOAD, size);
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -10812,6 +10888,11 @@ impl Host {
         {
             crate::book::made(b, || "a shared buffer".into());
         }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memtel::track(b, crate::memtel::SHARED, size);
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -10895,6 +10976,11 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memtel::track(b, crate::memtel::CARD, size);
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -10944,6 +11030,11 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memtel::track(b, crate::memtel::CARD, size);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {

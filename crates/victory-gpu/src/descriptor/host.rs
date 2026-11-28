@@ -218,6 +218,13 @@ pub(crate) struct HostHeap {
     /// given up for room are found ([`HostHeap::give_up_idle`]). A hint,
     /// checked against what the slot holds before anything is done.
     served: Mutex<std::collections::HashMap<u32, usize>>,
+    /// Title slots given up for room ([`HostHeap::give_up_idle`]) and when
+    /// ([`crate::host::now_ms`]), for [`HostHeap::texture_slots_read_again`]
+    /// (`VICTORY_STAMPS_UNPARK=1`): only filled with the switch.
+    given_up_ms: Mutex<std::collections::HashMap<u32, u64>>,
+    /// The round of the stamps [`HostHeap::texture_slots_read_again`] last
+    /// looked at.
+    read_again_round: std::sync::atomic::AtomicU64,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -1157,6 +1164,21 @@ pub(crate) fn queue_host_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_none_or(|v| v != "0"))
 }
 
+/// Whether title slots given up for room come back as soon as a shader is
+/// seen reading them (`VICTORY_STAMPS_UNPARK=1`, off unless set; needs the
+/// slot stamps, `VICTORY_SLOT_STAMPS=1`): [`HostHeap::texture_slots_read_again`].
+#[cfg(windows)]
+pub(crate) fn stamps_unpark() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_STAMPS_UNPARK").is_some_and(|v| v == "1");
+        if on && !crate::stamps::on() {
+            tracing::warn!("VICTORY_STAMPS_UNPARK=1 needs VICTORY_SLOT_STAMPS=1: given-up slots wait for room as before");
+        }
+        on && crate::stamps::on()
+    })
+}
+
 /// Records of textures the host writes left out of the queue
 /// ([`queue_host_textures`]) since the start, counted by each thread in
 /// batches.
@@ -1448,6 +1470,40 @@ impl TextureQueue {
         self.held.insert(index, write);
         self.given_up.insert(index, write);
         true
+    }
+
+    /// A shader read slot `index` after its host copy was given up for room
+    /// ([`TextureQueue::give_up`]; `crate::stamps`, `VICTORY_STAMPS_UNPARK=1`):
+    /// it is no longer given up, and is due now as one written in `frame`
+    /// (the newest write, so among the first served), so the pass makes its
+    /// host copy again; without room it is held as any slot that waits for
+    /// room, and that is what makes room for it out of copies no shader
+    /// read. Whether it was still given up (written since, or made again,
+    /// it is not).
+    ///
+    /// (The idea of skornuta/victory-fork 4f76b002 and 0f906a45,
+    /// victory-memory-stack 0009 and 0012: a parked slot a shader is seen
+    /// reading is unparked and due at once. Here the given-up slot waited
+    /// for room behind every other slot, and room never came while the card
+    /// stood at its line: fx103 ended with 2,978 given-up slots waiting
+    /// for minutes, the grey stand-ins on parked cars.)
+    fn read_again(&mut self, index: u32, frame: u64) -> bool {
+        let Some(&write) = self.given_up.get(&index) else {
+            return false;
+        };
+        if !self.slots.get(&index).is_some_and(|w| w.write == write) {
+            self.given_up.remove(&index);
+            return false;
+        }
+        self.held.remove(&index);
+        // (`written` puts a new entry, which takes it out of `given_up`.)
+        self.written(index, frame, frame, false);
+        true
+    }
+
+    /// Whether slot `index` is given up for room now (and not written since).
+    fn is_given_up(&self, index: u32) -> bool {
+        self.given_up.get(&index).is_some_and(|write| self.slots.get(&index).is_some_and(|w| w.write == *write))
     }
 
     /// Slots held back for room now ([`TextureQueue::hold`]), and of the
@@ -2168,6 +2224,8 @@ impl HostHeap {
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
             marks,
             served: Mutex::default(),
+            given_up_ms: Mutex::default(),
+            read_again_round: std::sync::atomic::AtomicU64::new(0),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2564,17 +2622,23 @@ impl HostHeap {
     /// else holds too (a slot of another heap, a slot a draw made, a list)
     /// is passed over. Returns the title textures given up so (their host
     /// copies are now held by nothing but their title texture, for
-    /// `crate::resource::let_go_given_up`), the slots made stand-ins, and
-    /// the copies passed over.
+    /// `crate::resource::let_go_given_up`), the slots made stand-ins, the
+    /// copies passed over, and the copies kept because a shader read them.
+    ///
+    /// With the slot stamps (`crate::stamps`): a host copy goes only if no
+    /// shader read a texture from any slot that shows it for `idle_ms`
+    /// (picked by index, which the host does not see otherwise); while the
+    /// stamps are not current (no copy of them read lately), none goes.
     pub(crate) fn give_up_idle(
         &self,
         idle: &[crate::resource::IdleCopy],
         budget: u64,
         frame: u64,
-    ) -> (Vec<crate::resource::IdleCopy>, u64, u64) {
+        idle_ms: u64,
+    ) -> (Vec<crate::resource::IdleCopy>, u64, u64, u64) {
         use windows::core::Interface;
         if self.sampler || idle.is_empty() || budget == 0 {
-            return (Vec::new(), 0, 0);
+            return (Vec::new(), 0, 0, 0);
         }
         let wanted: std::collections::HashSet<usize> = idle.iter().map(|c| c.texture).collect();
         let mut by_texture: std::collections::HashMap<usize, Vec<u32>> = std::collections::HashMap::new();
@@ -2586,11 +2650,35 @@ impl HostHeap {
                 }
             }
         }
+        // The textures a shader read lately through any slot that shows them.
+        let sampled: std::collections::HashSet<usize> = if crate::stamps::on() {
+            let known = crate::stamps::with(|ages| {
+                ages.fresh().then(|| {
+                    by_texture
+                        .iter()
+                        .filter(|(_, slots)| slots.iter().any(|&slot| !ages.idle(slot, idle_ms)))
+                        .map(|(&texture, _)| texture)
+                        .collect()
+                })
+            });
+            match known.flatten() {
+                Some(sampled) => sampled,
+                // Not known: nothing is idle.
+                None => return (Vec::new(), 0, 0, 0),
+            }
+        } else {
+            std::collections::HashSet::new()
+        };
         let holds = |slot: u32, host: usize| self.kept_in(slot).is_some_and(|r| r.as_raw() as usize == host);
         let (mut given, mut slots, mut passed, mut bytes) = (Vec::new(), Vec::new(), 0u64, 0u64);
+        let mut kept_sampled = 0u64;
         for copy in idle {
             if bytes >= budget {
                 break;
+            }
+            if sampled.contains(&copy.texture) {
+                kept_sampled += 1;
+                continue;
             }
             let holding: Vec<u32> = by_texture
                 .get(&copy.texture)
@@ -2640,8 +2728,94 @@ impl HostHeap {
             for &slot in &slots {
                 textures.give_up(slot, frame);
             }
+            drop(textures);
+            if stamps_unpark() {
+                let now = crate::host::now_ms();
+                let mut at = self.given_up_ms.lock().unwrap_or_else(|e| e.into_inner());
+                for &slot in &slots {
+                    at.insert(slot, now);
+                }
+            }
         }
-        (given, slots.len() as u64, passed)
+        (given, slots.len() as u64, passed, kept_sampled)
+    }
+
+    /// For the line of the slot stamps: of the title slots the pass over
+    /// textures picked by index made show a host copy
+    /// ([`HostHeap::texture_slot_served`]), how many there are, how many a
+    /// shader read a texture from within `idle_ms`, and the title textures
+    /// shown by slots none of which was read in that time (their host
+    /// copies: what the stamps would let go). `None` without current stamps.
+    pub(crate) fn stamp_census(&self, idle_ms: u64) -> Option<(u64, u64, std::collections::HashSet<usize>)> {
+        if self.sampler {
+            return None;
+        }
+        let served: Vec<(u32, usize)> = {
+            let served = self.served.lock().unwrap_or_else(|e| e.into_inner());
+            served.iter().map(|(&slot, &texture)| (slot, texture)).collect()
+        };
+        crate::stamps::with(|ages| {
+            if !ages.fresh() {
+                return None;
+            }
+            let mut read = 0u64;
+            let mut busy = std::collections::HashSet::new();
+            let mut all = std::collections::HashSet::new();
+            for &(slot, texture) in &served {
+                all.insert(texture);
+                if !ages.idle(slot, idle_ms) {
+                    read += 1;
+                    busy.insert(texture);
+                }
+            }
+            all.retain(|t| !busy.contains(t));
+            Some((served.len() as u64, read, all))
+        })
+        .flatten()
+    }
+
+    /// `VICTORY_STAMPS_UNPARK=1`: the title slots given up for room
+    /// ([`HostHeap::give_up_idle`]) that a shader read after they were given
+    /// up (`crate::stamps`: their stand-in was sampled) are due again now
+    /// ([`TextureQueue::read_again`]). Once per round of the stamps at most
+    /// (nothing new is known between rounds). Returns how many, and of them
+    /// how many came back within 10 s of being given up (bad victims).
+    pub(crate) fn texture_slots_read_again(&self, frame: u64) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || !stamps_unpark() {
+            return (0, 0);
+        }
+        let mut at = self.given_up_ms.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_empty() {
+            return (0, 0);
+        }
+        let read: Option<Vec<(u32, u64)>> = crate::stamps::with(|ages| {
+            if !ages.fresh() || ages.round() == self.read_again_round.load(Relaxed) {
+                return None;
+            }
+            self.read_again_round.store(ages.round(), Relaxed);
+            Some(at.iter().filter(|&(&slot, &ms)| ages.read_after(slot, ms)).map(|(&slot, &ms)| (slot, ms)).collect())
+        })
+        .flatten();
+        let Some(read) = read else {
+            return (0, 0);
+        };
+        let now = crate::host::now_ms();
+        let (mut back, mut soon) = (0u64, 0u64);
+        let mut queue = self.queue(super::queue_site::MADE_DUE);
+        for (slot, ms) in read {
+            at.remove(&slot);
+            if queue.read_again(slot, frame) {
+                back += 1;
+                soon += u64::from(now.saturating_sub(ms) < 10_000);
+            }
+        }
+        // Slots written or made again since they were given up are not
+        // given up any more: forgotten now and then.
+        if at.len() > 4096 {
+            at.retain(|&slot, _| queue.is_given_up(slot));
+        }
+        (back, soon)
     }
 
     /// See [`TextureQueue::room`].
@@ -6579,6 +6753,36 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// A slot given up for room waits for room behind every other slot; a
+    /// shader reading it again (`VICTORY_STAMPS_UNPARK`) makes it due at
+    /// once as the newest write, and without room it waits for room as any
+    /// slot does (counted as held, not as given up), which makes room.
+    #[test]
+    fn a_given_up_slot_read_again_is_due_at_once() {
+        let mut q = TextureQueue::default();
+        for slot in [7u32, 8] {
+            q.written(slot, 1, 1, false);
+            let (_, write) = q.due(1, 10).into_iter().find(|d| d.0 == slot).unwrap();
+            q.done(slot, write);
+        }
+        assert!(q.give_up(7, 2) && q.give_up(8, 2));
+        assert!(q.is_given_up(7));
+        assert_eq!(q.waiting_for_room(), (0, 2));
+        assert!(q.due(1_000, 10).is_empty(), "given up: only room brings them back");
+        assert!(q.read_again(7, 50));
+        assert!(!q.is_given_up(7) && q.is_given_up(8));
+        assert!(!q.read_again(7, 51), "once");
+        let due = q.due(50, 10);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 7);
+        // No room for it: held as any slot, which is what asks for room.
+        q.hold(7, due[0].1, 60);
+        assert_eq!(q.waiting_for_room(), (1, 1));
+        // Written since it was given up: the title's write, not ours.
+        q.written(8, 52, 52, false);
+        assert!(!q.read_again(8, 53));
     }
 
     #[test]

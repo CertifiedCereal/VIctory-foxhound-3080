@@ -123,9 +123,9 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STAMPS,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, STAMPS_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    raw_views, set_raw_views, set_view_heap_limit, stamp_depth_counts, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -157,6 +157,32 @@ pub fn loop_limit() -> u32 {
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`slot_stamps`] for the tests of one thread (off unless a test sets it).
+    pub(crate) static SLOT_STAMPS_FOR_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether translated shaders note which view-heap slots they read textures
+/// from (`shader.rs` [`SLOT_STAMPS`]): `VICTORY_SLOT_STAMPS=1` (memstack2:
+/// off unless set; on unless 0 on the slot-stamps branch).
+/// Every texture handle a shader makes from the view heap also stores a 1 at
+/// its slot in the host's stamps buffer, so the host knows which host copies
+/// of textures picked by index are really sampled (`victory-gpu` `stamps.rs`).
+/// Part of the translation: the shader cache keys on it. Off in this crate's
+/// tests unless a test turns it on.
+pub fn slot_stamps() -> bool {
+    #[cfg(test)]
+    {
+        SLOT_STAMPS_FOR_TESTS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_STAMPS").is_some_and(|v| v == "1"))
+    }
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the

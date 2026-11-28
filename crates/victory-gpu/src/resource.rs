@@ -2552,6 +2552,28 @@ pub(crate) fn let_go_given_up(given: &[IdleCopy], idle_ms: u64, frames: u64) -> 
     (went, bytes)
 }
 
+/// The card bytes of the host copies of title textures `at` (their
+/// addresses, as the table of textures has them) that have one, each counted
+/// once: for the line of the slot stamps (`draw.rs` `stamp_line`).
+#[cfg(windows)]
+pub(crate) fn host_copy_bytes(at: &std::collections::HashSet<usize>) -> (u64, u64) {
+    let all = textures();
+    let (mut copies, mut bytes) = (0u64, 0u64);
+    for &texture in at {
+        if !all.contains(&texture) {
+            continue;
+        }
+        // SAFETY: in the table, under its lock (as in `let_go_idle`).
+        let r = unsafe { &*(texture as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((host, _)) = made.as_ref() {
+            copies += 1;
+            bytes += host.bytes;
+        }
+    }
+    (copies, bytes)
+}
+
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
 #[cfg(windows)]

@@ -40,6 +40,32 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// The root UAV `u<SLOT_STAMPS>` in [`ROOT_CBV_SPACE`] of a shader that
+/// makes texture handles from the view heap ([`super::slot_stamps`]): a raw
+/// buffer of [`STAMPS_COUNT`] dwords the host keeps on the card. Each such
+/// handle also stores a 1 at dword `slot` (no atomics: every writer writes
+/// the same; the lanes of a wave that share a slot write one place, which the
+/// card merges into one write). The host copies the buffer back and clears it
+/// every few frames (`victory-gpu` `stamps.rs`), and so knows which slots'
+/// textures shaders really sample: the title picks most textures by an index
+/// it computes and tells nobody.
+pub const SLOT_STAMPS: u8 = 251;
+/// Dwords of the [`SLOT_STAMPS`] buffer: slot indices are clamped to it.
+pub const STAMPS_COUNT: u32 = 1 << 21;
+
+/// Pixel programs translated since the start that stamp ([`SLOT_STAMPS`]):
+/// those given the early depth test for it, and those left with the late one
+/// (they discard, write depth, stencil or coverage, or have unordered views
+/// of their own). Translations served from the shader cache are not counted.
+static STAMPS_EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAMPS_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`STAMPS_EARLY`]: `[early, late]`.
+pub fn stamp_depth_counts() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [STAMPS_EARLY.load(Relaxed), STAMPS_LATE.load(Relaxed)]
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -227,6 +253,13 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Stores into the [`SLOT_STAMPS`] buffer made.
+    pub stamps: u32,
+    /// The program discards pixels (`dx.op.discard`).
+    pub discards: bool,
+    /// The program has unordered views of its own (picked from the heap or
+    /// root views other than [`SLOT_STAMPS`]).
+    pub own_uavs: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -285,6 +318,9 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            stamps: 0,
+            discards: false,
+            own_uavs: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -317,6 +353,9 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        if name == "discard" {
+            self.discards = true;
+        }
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -405,6 +444,9 @@ impl Shader {
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
+        }
+        if slot != SLOT_STAMPS {
+            self.own_uavs = true;
         }
         let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
@@ -513,6 +555,13 @@ impl Shader {
         } else {
             index
         };
+        if !sampler && props.0 & 0x1000 != 0 {
+            self.own_uavs = true;
+        }
+        // A texture read from the heap: its slot is noted for the host.
+        if !sampler && (1..=9).contains(&(props.0 & 0xFF)) && props.0 & 0x1000 == 0 && super::slot_stamps() {
+            self.stamp(block, index);
+        }
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
         } else {
@@ -529,6 +578,23 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    /// Notes, in `block`, that the program reads the texture at view-heap
+    /// slot `index` ([`SLOT_STAMPS`]): a plain store of 1 at that dword.
+    fn stamp(&mut self, block: usize, index: V) {
+        let i32t = self.t.i32;
+        let last = self.m.i32(STAMPS_COUNT - 1);
+        // (as `dx.op.binary` UMin, see `heap_handle_at`)
+        let slot = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.m.tag(slot, super::bitcode::Tag::Clamp);
+        let two = self.m.i32(2);
+        let byte = self.m.bin(block, super::bitcode::Bin::Shl, slot, two);
+        let h = self.root_uav_handle(SLOT_STAMPS);
+        let (iu, one, mask, align) = (self.m.undef(i32t), self.m.i32(1), self.m.i8(1), self.m.i32(4));
+        let void = self.t.void;
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, byte, iu, one, iu, iu, iu, mask, align]);
+        self.stamps += 1;
     }
 
     /// The finished container.
@@ -583,6 +649,27 @@ impl Shader {
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
+        }
+        // A pixel program that writes to an unordered view is tested for
+        // depth after it runs (its writes land for pixels the test rejects),
+        // so the stamps alone ([`SLOT_STAMPS`]) would cost a draw its early
+        // depth test. Where nothing else depends on when the test runs (no
+        // discard, no depth, stencil or coverage written, no unordered views
+        // of its own) the test before the program gives the same picture:
+        // asked for, as `[earlydepthstencil]`. (Alpha to coverage, which would
+        // differ, is never set by the host.) A program that discards keeps the
+        // late test and pays for its stamps there.
+        if self.pixel
+            && self.stamps > 0
+            && self.flags & flags::EARLY_DEPTH_STENCIL == 0
+            && !self.discards
+            && !self.own_uavs
+            && !self.outputs.iter().any(|o| o.kind == 14 || (17..=20).contains(&o.kind))
+        {
+            self.flags |= flags::EARLY_DEPTH_STENCIL;
+            STAMPS_EARLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if self.pixel && self.stamps > 0 {
+            STAMPS_LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let mut resources = None;
         let mut bindings = Vec::new();
