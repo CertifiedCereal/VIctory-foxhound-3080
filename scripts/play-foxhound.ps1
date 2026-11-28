@@ -125,5 +125,38 @@ $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
-try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
-finally { Pop-Location; $writer.Dispose() }
+try {
+    # The game writes its output into the log itself (cmd's redirection hands it the file), so no line of it goes
+    # through a pipe this window has to drain: through PowerShell, a line the game could not write at once held the
+    # thread that wrote it, a frame's own among them (trustno1-coder/VIctory-NVIDIA#1417). The window shows the log
+    # as it grows, from a reader the game never waits for.
+    $writer.Dispose(); $writer = $null
+    $shown = (Get-Item -LiteralPath $log).Length
+    $run = "`"$victory`" run `"$Exe`" --console $console --execute"
+    $game = Start-Process -FilePath $env:ComSpec -ArgumentList "/d /s /c `"$run >>`"$log`" 2>&1`"" -NoNewWindow -PassThru
+    $null = $game.Handle   # (keeps the exit code once it has ended)
+    # Opened after the game's own handle, sharing everything, so it can never keep the game from its log.
+    $reader = $null
+    try {
+        $tail = [IO.FileStream]::new($log, 'Open', 'Read', 'ReadWrite, Delete')
+        $null = $tail.Seek($shown, 'Begin')
+        $reader = [IO.StreamReader]::new($tail, [Text.UTF8Encoding]::new($false))
+    } catch { Write-Host "The log cannot be shown while the game runs ($($_.Exception.Message)); it is in $log." }
+    $part = ''
+    while ($true) {
+        $ended = $game.HasExited
+        if ($reader) {
+            $part += $reader.ReadToEnd()
+            $lines = $part -split "`r?`n"
+            $part = $lines[-1]
+            if ($lines.Count -gt 1) { $lines[0..($lines.Count - 2)] }
+        }
+        if ($ended) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($part) { $part }
+    if ($reader) { $reader.Dispose() }
+    if ($game.ExitCode) { Write-Host "victory run ended with $($game.ExitCode)." }
+    Write-Host "Log: $log"
+}
+finally { Pop-Location; if ($writer) { $writer.Dispose() } }
