@@ -2443,6 +2443,13 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not used since: the looks pass it by (`used == 0`) until
+                // a use makes its copy again. Kept, it stayed idle and every
+                // look over the line sorted and locked it, finding nothing
+                // to let go: a look cost 3 ms after a minute and 14 ms after
+                // 30 on a 10 GB card (foxhound issue #12). The next use
+                // stamps it under this lock (`host_resource`).
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None
@@ -2576,9 +2583,11 @@ pub(crate) fn let_go_given_up(given: &[IdleCopy], idle_ms: u64, frames: u64) -> 
                     && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
             });
             if idle {
-                // As in `let_go_idle`: the next use finds it not uploaded.
+                // As in `let_go_idle`: the next use finds it not uploaded,
+                // and the looks pass it by until then (issue #12).
                 crate::texture::unstage(copy.texture as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None
