@@ -8314,8 +8314,23 @@ impl HostList {
 
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
+    /// It may write anywhere, so no earlier placed copy is the newest write
+    /// to any range after it ([`HostList::place_constant`]).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
+        deferred.placed_written.clear();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.title_written();
+        drop(deferred);
+        self.changed_something();
+    }
+
+    /// As [`HostList::defer`], for work that writes title memory only inside
+    /// `[dst, dst + len)`: placed copies elsewhere stay the newest writes.
+    pub(crate) fn defer_into(&self, dst: usize, len: usize, work: impl Fn() + Send + 'static) {
+        let mut deferred = self.deferred();
+        let end = dst.saturating_add(len);
+        deferred.placed_written.retain(|(a, b, _)| *b <= dst || *a >= end);
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
         drop(deferred);

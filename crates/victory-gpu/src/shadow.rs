@@ -2502,12 +2502,18 @@ pub fn title_memory_gpu_readonly(at: usize, len: usize) {
     *all = merged;
     update_gpu_ro_bounds(&all);
     drop(all);
-    tracing::info!(
-        start = format_args!("{start:#x}"),
-        len = format_args!("{len:#x}"),
-        "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP={})",
-        u8::from(gpu_ro_skip())
-    );
+    // The first 16, then powers of two (as check_gpu_ro).
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    let n = NOTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len = format_args!("{len:#x}"),
+            noted = n,
+            "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP={})",
+            u8::from(gpu_ro_skip())
+        );
+    }
 }
 
 /// Removes `[at, at + len)` from GPU-read-only tracking (splitting any larger
@@ -3783,11 +3789,14 @@ impl Shadow {
             let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
             let clipped = len - kept;
             GPU_RO_LEFT.fetch_add(clipped, Ordering::Relaxed);
-            {
+            static LOGGED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_FULL.load(Ordering::Relaxed) {
                 static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
                 let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
                 let set = seen.get_or_insert_with(Default::default);
-                if set.len() < 64 && set.insert((address, len)) {
+                if set.len() >= 64 {
+                    LOGGED_FULL.store(true, Ordering::Relaxed);
+                } else if set.insert((address, len)) {
                     let kept_desc: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
                     tracing::info!(
                         declared = format_args!("{address:#x}..{:#x}", address + len),

@@ -2858,14 +2858,15 @@ pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
-    let asks = [
-        crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
-        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
-    ];
+    let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: soft.then_some(asks).into_iter().flatten().chain([
+            // Always: the only place a GPU protection change after allocation
+            // is recorded (VICTORY_GPU_RO_SKIP clips writes by that record).
+            // Without soft views nothing is lazy, so its materialize is a no-op.
+            crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
