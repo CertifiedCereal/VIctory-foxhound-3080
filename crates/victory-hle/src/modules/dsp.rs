@@ -46,6 +46,63 @@ fn gain() -> f32 {
     })
 }
 
+/// What the computed convolutions cost, in the log every 10 s while they run
+/// (info level, so release builds show it): streams computed and left silent
+/// since the start, blocks, CPU time and the longest block since the last line.
+mod work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    pub(super) static COMPUTED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SILENT: AtomicU64 = AtomicU64::new(0);
+    static BLOCKS: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static AUDIBLE: AtomicU64 = AtomicU64::new(0);
+    static LOUDEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// Milliseconds since `START` of the next line.
+    static NEXT: AtomicU64 = AtomicU64::new(10_000);
+    /// Milliseconds since `START` of the last line (its window's start).
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    const EVERY_MS: u64 = 10_000;
+
+    /// One computed block: what it took, and the loudest sample it wrote.
+    pub(super) fn block(took: Duration, peak: f32) {
+        let start = *START.get_or_init(Instant::now);
+        let ns = took.as_nanos() as u64;
+        BLOCKS.fetch_add(1, Relaxed);
+        NANOS.fetch_add(ns, Relaxed);
+        LONGEST.fetch_max(ns, Relaxed);
+        // -80 dBFS: a block with something to hear.
+        if peak > 1e-4 {
+            AUDIBLE.fetch_add(1, Relaxed);
+        }
+        // Non-negative floats order like their bits.
+        LOUDEST.fetch_max(peak.max(0.0).to_bits(), Relaxed);
+        let now = start.elapsed().as_millis() as u64;
+        let next = NEXT.load(Relaxed);
+        if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let (blocks, ns, longest) = (BLOCKS.swap(0, Relaxed), NANOS.swap(0, Relaxed), LONGEST.swap(0, Relaxed));
+        let (audible, loudest) = (AUDIBLE.swap(0, Relaxed), f32::from_bits(LOUDEST.swap(0, Relaxed)));
+        let window_ms = now.saturating_sub(LAST.swap(now, Relaxed)).max(1) as f64;
+        tracing::info!(
+            "audio DSP convolutions (VICTORY_DSP_CONVOLVE): {} streams computed, {} left silent since the start; \
+             {blocks} blocks in {:.0} s ({audible} with output above -80 dBFS, the loudest {:.1} dBFS), \
+             {:.1} ms of work ({:.2}% of one core), the longest block {} us",
+            COMPUTED.load(Relaxed),
+            SILENT.load(Relaxed),
+            window_ms / 1000.0,
+            20.0 * loudest.max(1e-9).log10(),
+            ns as f64 / 1e6,
+            ns as f64 / 1e6 / window_ms * 100.0,
+            longest / 1000
+        );
+    }
+}
+
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
@@ -188,6 +245,10 @@ pub extern "system" fn XDspActivate(
         computed = convolver.is_some(),
         "audio DSP stream activated"
     );
+    if kind == CONVOLUTION {
+        let counter = if convolver.is_some() { &work::COMPUTED } else { &work::SILENT };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
@@ -247,7 +308,10 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
+        let at = std::time::Instant::now();
         convolver.process(input, output, command.gains[0] * gain());
+        let took = at.elapsed();
+        work::block(took, output.iter().fold(0f32, |m, &v| m.max(v.abs())));
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
