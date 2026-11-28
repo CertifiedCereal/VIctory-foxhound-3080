@@ -888,9 +888,9 @@ impl Shader {
         // stay constant (1); otherwise a read element's mode wins over unread
         // siblings in the same row.
         if self.pixel {
-            reconcile_row_interp(&mut self.inputs);
+            reconcile_row_interp(&mut self.inputs, true);
         } else if graphics {
-            reconcile_row_interp(&mut self.outputs);
+            reconcile_row_interp(&mut self.outputs, false);
         }
 
         let sigs = if graphics {
@@ -1112,7 +1112,16 @@ impl Shader {
 /// Ensures elements sharing a signature row declare one DXIL interpolation
 /// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
 /// (`1`); otherwise, a used element's mode overrides unread siblings.
-fn reconcile_row_interp(elems: &mut [SigElement]) {
+///
+/// With `read` (a pixel program's inputs), a float the program reads keeps
+/// the mode its reads asked for even beside an integer or the front face: its
+/// mode is what the host interpolates, so forcing it constant would flatten a
+/// value the console interpolates. Such a row stays refused by the validator,
+/// as before (none of the title's rows is of this kind, per fxceless 26600c6's
+/// census of the 70 programs with two modes in a row). An output's mode, or an
+/// input no read asks for, decides nothing and is reconciled as before.
+fn reconcile_row_interp(elems: &mut [SigElement], read: bool) {
+    let keeps = |e: &SigElement| read && e.usage != 0 && e.kind != 13 && e.comp == 9;
     let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
         std::collections::HashMap::new();
     for e in elems.iter() {
@@ -1134,7 +1143,9 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
         }
         if let Some(&(force_const, used_mode)) = row_mode.get(&row) {
             if force_const {
-                e.interp = 1;
+                if !keeps(e) {
+                    e.interp = 1;
+                }
             } else if e.usage == 0
                 && let Some(m) = used_mode
             {
@@ -1171,10 +1182,32 @@ mod tests {
             elem("TEXCOORD", 0, 9, 2, 8, 0, 0),
             elem("TEXCOORD", 0, 9, 3, 8, 1, 1),
         ];
-        reconcile_row_interp(&mut elems);
+        reconcile_row_interp(&mut elems, true);
         assert_eq!(elems[0].interp, 1);
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    /// A float a pixel program reads keeps its mode beside the front face or
+    /// an integer (the row stays refused rather than flattened); as an output
+    /// the same row is made constant.
+    #[test]
+    fn a_read_pixel_input_keeps_its_mode_beside_an_integer() {
+        let row = || {
+            vec![
+                elem("TEXCOORD", 0, 9, 2, 9, 0, 1),
+                elem("SV_IsFrontFace", 13, 5, 1, 9, 1, 1),
+                elem("TEXCOORD", 0, 9, 2, 6, 0, 1),
+                elem("TEXCOORD", 0, 5, 1, 6, 1, 1),
+                elem("TEXCOORD", 0, 9, 2, 6, 2, 0),
+            ]
+        };
+        let mut inputs = row();
+        reconcile_row_interp(&mut inputs, true);
+        assert_eq!(inputs.iter().map(|e| e.interp).collect::<Vec<_>>(), [2, 1, 2, 1, 1]);
+        let mut outputs = row();
+        reconcile_row_interp(&mut outputs, false);
+        assert_eq!(outputs.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 1, 1, 1]);
     }
 }
