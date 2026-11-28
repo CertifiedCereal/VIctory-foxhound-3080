@@ -476,8 +476,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
     let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
     let buffer = ahead.or_else(|| host.uav_buffer(size));
-    if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    match &buffer {
+        Some(b) => crate::priority::hot(&host.device, b, crate::priority::Hot::Copy, size),
+        None => {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        }
     }
     buffer
 }
@@ -621,8 +624,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    match &buffer {
+        Some(b) => crate::priority::hot(&host.device, b, crate::priority::Hot::Window, size),
+        None => {
+            WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
     }
     buffer
 }

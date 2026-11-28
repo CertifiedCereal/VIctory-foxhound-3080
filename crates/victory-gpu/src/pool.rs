@@ -58,6 +58,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = SLABS.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if slab() {
+        slab_line(tick);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -119,51 +122,160 @@ pub(crate) fn slab() -> bool {
         let on = !on() && std::env::var_os("VICTORY_TEXTURE_SLAB").is_some_and(|v| v == "1");
         if on {
             tracing::info!(
-                "small textures (top level in 16 tiles of 4 KiB) placed at 4 KiB in 2 MiB slab blocks (VICTORY_TEXTURE_SLAB=1)"
+                slab_1d = u8::from(slab_1d()),
+                "small textures (top level in 16 tiles of 4 KiB) placed at 4 KiB in 2 MiB slab blocks (VICTORY_TEXTURE_SLAB=1):                  one-layer 2D textures, and with VICTORY_TEXTURE_SLAB_1D=1 (the default) 1D textures, 1D arrays and 2D arrays too"
             );
         }
         on
     })
 }
 
+/// Whether 1D textures, 1D arrays and 2D arrays go to the slabs too
+/// ([`slab`] on; `VICTORY_TEXTURE_SLAB_1D=0`: only one-layer 2D textures,
+/// as before, the others allocations of their own).
+///
+/// The title fills about 5,000 Texture1D textures of 4 KiB or less (lookup
+/// tables, RGBA8 sRGB), each an allocation of its own of 64 KiB:
+/// Kalmarv/XCL #3008 (24fdb7b92, `small_tex.rs`, `XCL_SMALL_TEXTURES=1`)
+/// counted 8,361 such small textures in 523 MiB on this title and put 8,192
+/// of them in 58 MiB of 4 KiB placements, 461 MB less card memory (RTX
+/// 5070 Ti). XCL asks the driver alone; here the size rule ([`small_shape`])
+/// comes first, so the description the GTX 1650 driver crashed on is never
+/// asked about.
+fn slab_1d() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SLAB_1D").is_none_or(|v| v != "0"))
+}
+
+/// What a texture the slabs take is: a one-layer 2D texture (as before),
+/// a 1D texture, an array of them, or a 2D array ([`slab_1d`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shape {
+    Flat = 0,
+    Line = 1,
+    Lines = 2,
+    Layers = 3,
+}
+
+impl Shape {
+    const ALL: [Shape; 4] = [Shape::Flat, Shape::Line, Shape::Lines, Shape::Layers];
+
+    fn name(self) -> &'static str {
+        match self {
+            Shape::Flat => "2D",
+            Shape::Line => "1D",
+            Shape::Lines => "1D arrays",
+            Shape::Layers => "2D arrays",
+        }
+    }
+}
+
+/// [`small_shape`] with [`slab_1d`]'s answer.
+fn small_rule(d: &D3D12_RESOURCE_DESC) -> Option<Shape> {
+    small_shape(d, slab_1d())
+}
+
 /// Whether a texture of `d` may be placed at 4 KiB
-/// (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`): its most detailed level
-/// fits in 16 tiles of 4 KiB, the debug layer's rule before error #721.
-/// Asking `GetResourceAllocationInfo` for 4 KiB on anything larger is that
-/// error, and an NVIDIA driver (GTX 1650, nvwgf2umx) access-violated on it
-/// instead of answering `u64::MAX`. Conservative as D3D12MA's
-/// `CanUseSmallAlignment`: one-sample 2D, one layer, no target or depth, a
-/// known 8 to 128-bit element. Ported from ad3lre/victory-nvidia-8gb
-/// a1f6fc88 (`resource::small_placement`, Dabagh, GPL-3.0).
-fn small_rule(d: &D3D12_RESOURCE_DESC) -> bool {
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0
+/// (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`), and as what ([`Shape`]):
+/// its most detailed level fits in 16 tiles of 4 KiB, the debug layer's
+/// rule before error #721. Asking `GetResourceAllocationInfo` for 4 KiB on
+/// anything larger is that error, and an NVIDIA driver (GTX 1650,
+/// nvwgf2umx) access-violated on it instead of answering `u64::MAX`.
+/// One-sample, no target or depth, a known 8 to 128-bit element. Without
+/// `others` as D3D12MA's `CanUseSmallAlignment`: 2D, one layer. With it
+/// also 1D textures (one row of elements, no block compression: a 4 KiB
+/// tile is 4,096 bytes of a row) and arrays of either, whose layers'
+/// most detailed levels together fit in the 16 tiles (stricter than the
+/// rule, which looks at one layer). Ported from ad3lre/victory-nvidia-8gb
+/// a1f6fc88 (`resource::small_placement`, Dabagh, GPL-3.0); 1D and arrays
+/// after Kalmarv/XCL #3008 ([`slab_1d`]). The driver's answer to the 4 KiB
+/// query (`slab_texture`) still decides.
+fn small_shape(d: &D3D12_RESOURCE_DESC, others: bool) -> Option<Shape> {
+    if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0
         || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
         || d.SampleDesc.Count != 1
-        || d.DepthOrArraySize != 1
+        || d.DepthOrArraySize == 0
         || d.Width == 0
         || d.Height == 0
     {
-        return false;
+        return None;
     }
-    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else {
-        return false;
+    let layers = u64::from(d.DepthOrArraySize);
+    let shape = match (d.Dimension, layers) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1) => Shape::Flat,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, _) if others => Shape::Layers,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1) if others => Shape::Line,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, _) if others => Shape::Lines,
+        _ => return None,
     };
-    let (mut x, mut y) = (d.Width, u64::from(d.Height));
-    if block > 1 {
-        x = x.div_ceil(block);
-        y = y.div_ceil(block);
+    let (bytes, block) = crate::resource::element(d.Format.0 as u32)?;
+    if !matches!(bytes, 1 | 2 | 4 | 8 | 16) {
+        return None;
     }
-    // Elements of a 4 KiB tile, by bits an element.
-    let (tile_x, tile_y): (u64, u64) = match bytes * 8 {
-        8 => (64, 64),
-        16 => (64, 32),
-        32 => (32, 32),
-        64 => (32, 16),
-        128 => (16, 16),
-        _ => return false,
+    let tiles = if matches!(shape, Shape::Line | Shape::Lines) {
+        // A 1D texture has one row and no block-compressed formats.
+        if block > 1 || d.Height != 1 {
+            return None;
+        }
+        d.Width.checked_mul(bytes)?.div_ceil(4096)
+    } else {
+        let (mut x, mut y) = (d.Width, u64::from(d.Height));
+        if block > 1 {
+            x = x.div_ceil(block);
+            y = y.div_ceil(block);
+        }
+        // Elements of a 4 KiB tile, by bits an element.
+        let (tile_x, tile_y): (u64, u64) = match bytes * 8 {
+            8 => (64, 64),
+            16 => (64, 32),
+            32 => (32, 32),
+            64 => (32, 16),
+            _ => (16, 16),
+        };
+        x.div_ceil(tile_x).saturating_mul(y.div_ceil(tile_y))
     };
-    x.div_ceil(tile_x).saturating_mul(y.div_ceil(tile_y)) <= 16
+    (tiles.saturating_mul(layers) <= 16).then_some(shape)
+}
+
+/// The slabs' textures by [`Shape`]: alive now, the bytes of their pieces,
+/// the bytes they would take as allocations of their own; made since the
+/// start; and those the size rule took that the driver would not place at
+/// 4 KiB (left allocations of their own).
+static SHAPES: [[AtomicU64; 5]; 4] = [const { [const { AtomicU64::new(0) }; 5] }; 4];
+
+/// When the slabs' minute line ([`slab_line`]) is next due ([`now`]).
+static SLAB_LINE_AT: AtomicU64 = AtomicU64::new(60_000);
+
+/// Once a minute from a minute in, with the slabs on: what they hold by
+/// [`Shape`], so a run shows what `VICTORY_TEXTURE_SLAB_1D` changes.
+fn slab_line(tick: u64) {
+    let due = SLAB_LINE_AT.load(Ordering::Relaxed);
+    if tick < due || SLAB_LINE_AT.compare_exchange(due, tick.max(due) + 60_000, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
+    let mut text = String::new();
+    let (mut pieces, mut own) = (0, 0);
+    for shape in Shape::ALL {
+        let [alive, held, as_own, made, refused] = SHAPES[shape as usize].each_ref().map(|a| a.load(Ordering::Relaxed));
+        pieces += held;
+        own += as_own;
+        text.push_str(&format!(
+            "; {}: {alive} alive in {:.1} MB ({:.1} MB as their own), {made} made, {refused} the driver would not place at 4 KiB",
+            shape.name(),
+            mb(held),
+            mb(as_own)
+        ));
+    }
+    let blocks = lock(&SLABS).blocks() as u64 * SLAB_BLOCK;
+    tracing::info!(
+        "slabs of small textures (VICTORY_TEXTURE_SLAB=1, VICTORY_TEXTURE_SLAB_1D={}): {:.1} MB of blocks, {:.1} MB held by textures alive, \
+         which as allocations of their own would take {:.1} MB{text}",
+        u8::from(slab_1d()),
+        mb(blocks),
+        mb(pieces),
+        mb(own)
+    );
 }
 
 /// Diagnostics, with the pool and the slabs off: textures the title fills
@@ -537,8 +649,10 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
-    /// The piece is of a slab block ([`SLABS`]), not of [`TEXTURES`].
-    slab: bool,
+    /// The piece is of a slab block ([`SLABS`]), not of [`TEXTURES`]: the
+    /// texture's [`Shape`] and its bytes as an allocation of its own
+    /// ([`SHAPES`]).
+    slab: Option<(Shape, u64)>,
 }
 
 struct Methods([*const (); 3]);
@@ -575,7 +689,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            if gone.slab {
+            if let Some((shape, as_own)) = gone.slab {
+                let counts = &SHAPES[shape as usize];
+                counts[0].fetch_sub(1, Ordering::Relaxed);
+                counts[1].fetch_sub(gone.piece.len, Ordering::Relaxed);
+                counts[2].fetch_sub(as_own, Ordering::Relaxed);
                 HELD_SLAB.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 lock(&SLABS).give(gone.piece, now());
             } else {
@@ -766,7 +884,7 @@ pub(crate) fn placed_in_block(texture: &ID3D12Resource) -> bool {
     size != 0
 }
 
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, slab: bool) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, slab: Option<(Shape, u64)>) {
     const KEY: GUID = RECLAIM_KEY;
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, slab }));
     // SAFETY: a COM object of ours with one reference, which this takes and
@@ -814,7 +932,7 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    unsafe { place(device, &d, state, info, false) }
+    unsafe { place(device, &d, state, info, None) }
 }
 
 /// [`texture`] with the slabs on: a small texture ([`small_rule`]) at a
@@ -824,27 +942,24 @@ pub(crate) unsafe fn texture(
 /// # Safety
 /// `d` is a valid description.
 unsafe fn slab_texture(device: &ID3D12Device, mut d: D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
-    if !small_rule(&d) {
-        return None;
-    }
+    let shape = small_rule(&d)?;
     let small = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
     d.Alignment = small;
     // SAFETY: a plain query, for a description the size rule accepts.
     let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     if info.SizeInBytes == u64::MAX || info.Alignment != small || info.SizeInBytes > SLAB_BLOCK / 2 {
+        SHAPES[shape as usize][4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let made = unsafe { place(device, &d, state, info, true) }?;
+    // What it would take as an allocation of its own (for the minute line).
+    let mut own = d;
+    own.Alignment = 0;
+    // SAFETY: a plain query.
+    let as_own = unsafe { device.GetResourceAllocationInfo(0, &[own]) }.SizeInBytes;
+    let as_own = if as_own == u64::MAX { info.SizeInBytes.next_multiple_of(64 << 10) } else { as_own };
+    let made = unsafe { place(device, &d, state, info, Some((shape, as_own))) }?;
     #[cfg(feature = "diagnostics")]
-    {
-        let mut own = d;
-        own.Alignment = 0;
-        // SAFETY: a plain query.
-        let as_own = unsafe { device.GetResourceAllocationInfo(0, &[own]) }.SizeInBytes;
-        if as_own != u64::MAX {
-            SLAB_AS_OWN.fetch_add(as_own, Ordering::Relaxed);
-        }
-    }
+    SLAB_AS_OWN.fetch_add(as_own, Ordering::Relaxed);
     Some(made)
 }
 
@@ -852,7 +967,7 @@ unsafe fn slab_texture(device: &ID3D12Device, mut d: D3D12_RESOURCE_DESC, state:
 /// slabs would take ([`SMALL_COMMITTED`]).
 #[cfg(feature = "diagnostics")]
 fn count_small_committed(device: &ID3D12Device, mut d: D3D12_RESOURCE_DESC) {
-    if !small_rule(&d) {
+    if small_rule(&d).is_none() {
         return;
     }
     d.Alignment = 0;
@@ -878,8 +993,9 @@ unsafe fn place(
     d: &D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
     info: D3D12_RESOURCE_ALLOCATION_INFO,
-    slab: bool,
+    shaped: Option<(Shape, u64)>,
 ) -> Option<ID3D12Resource> {
+    let slab = shaped.is_some();
     let (pool, block_bytes, held) = if slab { (&SLABS, SLAB_BLOCK, &HELD_SLAB) } else { (&TEXTURES, BLOCK, &HELD) };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
@@ -906,6 +1022,9 @@ unsafe fn place(
         {
             crate::host::name(h, || "slab of small textures (2 MiB)".into());
         }
+        if let Some(h) = &heap {
+            crate::priority::hot(device, h, crate::priority::Hot::Block, block_bytes);
+        }
         heap
     })?;
     let mut made: Option<ID3D12Resource> = None;
@@ -915,7 +1034,14 @@ unsafe fn place(
     match (result, made) {
         (Ok(()), Some(made)) => {
             held.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece, slab);
+            if let Some((shape, as_own)) = shaped {
+                let counts = &SHAPES[shape as usize];
+                counts[0].fetch_add(1, Ordering::Relaxed);
+                counts[1].fetch_add(piece.len, Ordering::Relaxed);
+                counts[2].fetch_add(as_own, Ordering::Relaxed);
+                counts[3].fetch_add(1, Ordering::Relaxed);
+            }
+            give_back_with(&made, piece, shaped);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -966,21 +1092,73 @@ mod tests {
     #[test]
     fn four_kilobyte_placement_only_when_the_top_level_fits_in_sixteen_tiles() {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
-        assert!(small_rule(&desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM)));
-        assert!(small_rule(&desc(128, 128, DXGI_FORMAT_R8G8B8A8_UNORM)));
-        assert!(!small_rule(&desc(129, 128, DXGI_FORMAT_R8G8B8A8_UNORM)));
-        assert!(!small_rule(&desc(1024, 1024, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        // The rule as before (`VICTORY_TEXTURE_SLAB_1D=0`): one-layer 2D only.
+        let old = |d: &D3D12_RESOURCE_DESC| small_shape(d, false).is_some();
+        assert!(old(&desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(old(&desc(128, 128, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(!old(&desc(129, 128, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(!old(&desc(1024, 1024, DXGI_FORMAT_R8G8B8A8_UNORM)));
         // BC7: 16 bytes a 4x4 block, 16x16 blocks a tile: 256x256 is 16 tiles.
-        assert!(small_rule(&desc(256, 256, DXGI_FORMAT_BC7_UNORM)));
-        assert!(!small_rule(&desc(512, 256, DXGI_FORMAT_BC7_UNORM)));
+        assert!(old(&desc(256, 256, DXGI_FORMAT_BC7_UNORM)));
+        assert!(!old(&desc(512, 256, DXGI_FORMAT_BC7_UNORM)));
         // BC1: 8 bytes a block, 32x16 blocks a tile.
-        assert!(small_rule(&desc(512, 256, DXGI_FORMAT_BC1_UNORM)));
+        assert!(old(&desc(512, 256, DXGI_FORMAT_BC1_UNORM)));
         let mut target = desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
         target.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        assert!(!small_rule(&target), "targets stay at 64 KiB");
+        assert!(!old(&target), "targets stay at 64 KiB");
+        assert!(small_shape(&target, true).is_none(), "targets stay at 64 KiB with the others too");
         let mut array = desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
         array.DepthOrArraySize = 6;
-        assert!(!small_rule(&array), "arrays stay at 64 KiB");
+        assert!(!old(&array), "arrays stay at 64 KiB");
+        assert_eq!(small_shape(&desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM), true), Some(Shape::Flat));
+    }
+
+    fn line(width: u64, layers: u16, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, DepthOrArraySize: layers, ..desc(width, 1, format) }
+    }
+
+    #[test]
+    fn one_dimensional_textures_and_small_arrays_go_to_the_slabs() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R32G32B32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        // The title's lookup tables: 256 RGBA8 texels, 1 KiB.
+        assert_eq!(small_shape(&line(256, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), true), Some(Shape::Line));
+        assert_eq!(small_shape(&line(256, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), false), None, "VICTORY_TEXTURE_SLAB_1D=0");
+        // 16 tiles of a row: 16,384 RGBA8 texels is 64 KiB, one more is not.
+        assert_eq!(small_shape(&line(16_384, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), true), Some(Shape::Line));
+        assert_eq!(small_shape(&line(16_385, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), true), None);
+        assert_eq!(small_shape(&line(65_536, 1, DXGI_FORMAT_R8_UNORM), true), Some(Shape::Line));
+        assert_eq!(small_shape(&line(4_096, 1, DXGI_FORMAT_R32G32B32A32_FLOAT), true), Some(Shape::Line));
+        assert_eq!(small_shape(&line(4_097, 1, DXGI_FORMAT_R32G32B32A32_FLOAT), true), None);
+        // 96-bit elements have no tile shape; block compression has no 1D.
+        assert_eq!(small_shape(&line(16, 1, DXGI_FORMAT_R32G32B32_FLOAT), true), None);
+        assert_eq!(small_shape(&line(64, 1, DXGI_FORMAT_BC1_UNORM), true), None);
+        // Arrays: the layers' top levels together in 16 tiles.
+        assert_eq!(small_shape(&line(256, 4, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), true), Some(Shape::Lines));
+        assert_eq!(small_shape(&line(1_024, 16, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), true), Some(Shape::Lines));
+        assert_eq!(small_shape(&line(1_024, 17, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), true), None);
+        let mut cube = desc(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        cube.DepthOrArraySize = 6;
+        assert_eq!(small_shape(&cube, true), Some(Shape::Layers));
+        cube.DepthOrArraySize = 17;
+        assert_eq!(small_shape(&cube, true), None, "17 tiles");
+        let mut wide = desc(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        wide.DepthOrArraySize = 4;
+        assert_eq!(small_shape(&wide, true), Some(Shape::Layers), "4 tiles a layer, 16 in all");
+        wide.DepthOrArraySize = 5;
+        assert_eq!(small_shape(&wide, true), None);
+        // 3D textures and multisampled ones stay allocations of their own.
+        let mut volume = desc(16, 16, DXGI_FORMAT_R8_UNORM);
+        volume.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert_eq!(small_shape(&volume, true), None);
+        let mut sampled = line(256, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        sampled.SampleDesc.Count = 4;
+        assert_eq!(small_shape(&sampled, true), None);
+        let mut zero = line(256, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        zero.DepthOrArraySize = 0;
+        assert_eq!(small_shape(&zero, true), None);
     }
 
     #[test]
