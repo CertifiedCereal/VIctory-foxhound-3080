@@ -2197,13 +2197,13 @@ mod title_count {
     pub(super) const WOULD: usize = 9;
     pub(super) const WOULD_SLOTS: usize = 12;
     /// With `VICTORY_TABLE_FROM_FIRST=1`: tables made afresh from their first
-    /// read descriptor and the slots before it not taken; the slots before
-    /// the first named entry that were taken all the same (the shader may
-    /// read there: a computed offset, or none traced).
+    /// read descriptor and the slots before it not taken; then the slots
+    /// before the first named entry that were taken all the same, by
+    /// `crate::draw::Kept` (from [`KEPT`] on, in its order).
     pub(super) const TRIMMED_TABLES: usize = 15;
     pub(super) const TRIMMED: usize = 16;
-    pub(super) const TRIM_KEPT: usize = 17;
-    pub(super) const COUNT: usize = 18;
+    pub(super) const KEPT: usize = 17;
+    pub(super) const COUNT: usize = 23;
 }
 
 /// What the title does with the high slots of its view heap (from
@@ -2361,7 +2361,16 @@ impl TitleUse {
     /// A table was made afresh ([`HostHeap::title_fresh`]); `kept`: the title
     /// slots the host keeps. Of one that reaches at or past them, the last
     /// slot it reaches and how many such tables there were since the start.
-    fn fresh(&self, kept: u32, first: Option<u32>, n: u32, cbv: bool, lead: u32, trimmed: u32) -> Option<(u32, u64)> {
+    fn fresh(
+        &self,
+        kept: u32,
+        first: Option<u32>,
+        n: u32,
+        cbv: bool,
+        lead: u32,
+        trimmed: u32,
+        why: Option<crate::draw::Kept>,
+    ) -> Option<(u32, u64)> {
         use title_count::*;
         let (tables, slots) = if cbv { (FRESH_CBV, FRESH_CBV_SLOTS) } else { (FRESH_PAST, FRESH_PAST_SLOTS) };
         let lead = lead.min(n);
@@ -2369,10 +2378,10 @@ impl TitleUse {
         self.add(tables, 1);
         self.add(slots, u64::from(n - trimmed));
         self.add(FRESH_LEAD, u64::from(lead));
-        if crate::draw::table_from_first() || trimmed > 0 {
-            self.add(TRIMMED_TABLES, u64::from(trimmed > 0));
-            self.add(TRIMMED, u64::from(trimmed));
-            self.add(TRIM_KEPT, u64::from(lead - trimmed));
+        self.add(TRIMMED_TABLES, u64::from(trimmed > 0));
+        self.add(TRIMMED, u64::from(trimmed));
+        if let Some(why) = why {
+            self.add(KEPT + why as usize, u64::from(lead - trimmed));
         }
         let last = first?.saturating_add(n.saturating_sub(1));
         self.highest(1, last);
@@ -2905,11 +2914,11 @@ impl HostHeap {
     /// shader names, in the dynamic slots of all but the first `trimmed`
     /// (`crate::draw::table_from_first`); `cbv`: it holds a constant buffer
     /// (else it was made afresh because it reaches past the slots kept).
-    pub(crate) fn title_fresh(&self, first: Option<u32>, n: u32, cbv: bool, lead: u32, trimmed: u32) {
+    pub(crate) fn title_fresh(&self, first: Option<u32>, n: u32, cbv: bool, lead: u32, trimmed: u32, why: Option<crate::draw::Kept>) {
         let Some(u) = &self.title_use else {
             return;
         };
-        let Some((last, total)) = u.fresh(self.count, first, n, cbv, lead, trimmed) else {
+        let Some((last, total)) = u.fresh(self.count, first, n, cbv, lead, trimmed, why) else {
             return;
         };
         if self.count < u.fitted && u.warn_due(1) {
@@ -2974,18 +2983,25 @@ impl HostHeap {
         let per = |n: u64| n as f64 / frames;
         let trimmed = if crate::draw::table_from_first() {
             let f = crate::draw::TABLE_FLOORS.each_ref().map(|n| n.load(Relaxed));
+            // (In the order of `crate::draw::Kept`.)
+            let [untraced, failed, stand_in, computed, below, other] = std::array::from_fn(|i| per(c[KEPT + i]));
             format!(
                 "; VICTORY_TABLE_FROM_FIRST=1: {:.1} tables per frame made from the first descriptor their shader reads, {:.0} slots \
-                 per frame not taken, {:.0} slots before a named entry taken all the same (the code may read there: an offset it \
-                 computes, or its reads were not traced); since the start {} programs' table reads traced, {} not, {} tables whose \
-                 lowest read is known, {} read at an offset the code computes",
+                 per frame not taken; slots per frame before a named entry taken all the same: {untraced:.0} of programs not traced \
+                 yet, {failed:.0} whose trace failed, {stand_in:.0} of the indirect-light stand-in's, {computed:.0} of tables read at an \
+                 offset the code computes (or below 0, or picked by a root constant), {below:.0} the code reads below its first named \
+                 entry, {other:.0} other; since the start {} programs asked to be traced (beside the frames), {} traced in {:.1} s \
+                 ({:.1} ms each), {} failed, {} waiting; {} tables whose lowest read is known, {} read at an offset the code computes",
                 per(c[TRIMMED_TABLES]),
                 per(c[TRIMMED]),
-                per(c[TRIM_KEPT]),
                 f[0],
                 f[1],
+                f[3] as f64 / 1e6,
+                f[3] as f64 / 1000.0 / (f[1] + f[2]).max(1) as f64,
                 f[2],
-                f[3],
+                f[0].saturating_sub(f[1] + f[2]),
+                f[4],
+                f[5],
             )
         } else {
             String::new()
@@ -8322,10 +8338,10 @@ mod title_slots_tests {
         let u = TitleUse::new(TITLE, 600_000, 737_855).unwrap();
         let kept = 600_000;
         let c = |i: usize| u.counts[i].load(Relaxed);
-        assert_eq!(u.fresh(kept, Some(10), 40, true, 3, 0), None);
-        assert_eq!(u.fresh(kept, Some(599_990), 20, false, 0, 0), Some((600_009, 1)));
-        assert_eq!(u.fresh(kept, Some(800_000), 300, false, 500, 0), Some((800_299, 2)));
-        assert_eq!(u.fresh(kept, None, 8, true, 0, 0), None);
+        assert_eq!(u.fresh(kept, Some(10), 40, true, 3, 0, None), None);
+        assert_eq!(u.fresh(kept, Some(599_990), 20, false, 0, 0, None), Some((600_009, 1)));
+        assert_eq!(u.fresh(kept, Some(800_000), 300, false, 500, 0, None), Some((800_299, 2)));
+        assert_eq!(u.fresh(kept, None, 8, true, 0, 0, None), None);
         assert_eq!([c(FRESH_CBV), c(FRESH_CBV_SLOTS), c(FRESH_PAST), c(FRESH_PAST_SLOTS)], [2, 48, 2, 320]);
         // (The lead is at most the table.)
         assert_eq!(c(FRESH_LEAD), 3 + 300);
@@ -8338,15 +8354,26 @@ mod title_slots_tests {
         use title_count::*;
         let u = TitleUse::new(TITLE, 737_855, 737_855).unwrap();
         let c = |i: usize| u.counts[i].load(Relaxed);
-        // 40 slots, 10 before the first named entry, 6 of them not taken.
-        u.fresh(737_855, Some(900_000), 40, true, 10, 6);
+        use crate::draw::Kept;
+        let kept = |why: Kept| c(KEPT + why as usize);
+        // 40 slots, 10 before the first named entry, 6 of them not taken (the
+        // code reads below the first named entry).
+        u.fresh(737_855, Some(900_000), 40, true, 10, 6, Some(Kept::Below));
         assert_eq!([c(FRESH_CBV), c(FRESH_CBV_SLOTS), c(FRESH_LEAD)], [1, 34, 10]);
-        assert_eq!([c(TRIMMED_TABLES), c(TRIMMED), c(TRIM_KEPT)], [1, 6, 4]);
+        assert_eq!([c(TRIMMED_TABLES), c(TRIMMED), kept(Kept::Below)], [1, 6, 4]);
         // The last slot it reaches stays the table's.
         assert_eq!(u.highest[1].load(Relaxed), 900_040);
         // Never more trimmed than the lead, nor the lead more than the table.
-        u.fresh(737_855, Some(900_000), 8, true, 20, 30);
+        u.fresh(737_855, Some(900_000), 8, true, 20, 30, None);
         assert_eq!([c(FRESH_CBV_SLOTS), c(FRESH_LEAD), c(TRIMMED)], [34, 18, 14]);
+        // Kept whole, counted by why: not traced yet, read at a computed offset.
+        u.fresh(737_855, Some(900_000), 16, true, 5, 0, Some(Kept::Untraced));
+        u.fresh(737_855, Some(900_000), 16, true, 7, 0, Some(Kept::Computed));
+        u.fresh(737_855, Some(900_000), 16, true, 3, 0, Some(Kept::StandIn));
+        assert_eq!([kept(Kept::Untraced), kept(Kept::Computed), kept(Kept::StandIn), kept(Kept::Failed)], [5, 7, 3, 0]);
+        assert_eq!(c(TRIMMED_TABLES), 2);
+        // Six reasons, all inside the counts.
+        assert_eq!(KEPT + Kept::Other as usize, COUNT - 1);
     }
 
     #[test]

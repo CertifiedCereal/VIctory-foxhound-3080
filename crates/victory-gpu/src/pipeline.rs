@@ -258,21 +258,13 @@ fn translate(container: &[u8], whole_tables: bool) -> Result<Translated, String>
             HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
         )
     });
-    // With `VICTORY_TABLE_FROM_FIRST=1`: the lowest descriptor of each table
-    // the code reads, traced again from the console program (the cached
-    // translation does not keep it). Not for `whole_tables`.
-    let floors = program
-        .as_ref()
-        .filter(|_| crate::draw::table_from_first() && !whole_tables)
-        .map(|p| {
-            let floors = crate::draw::program_table_floors(p);
-            crate::draw::TABLE_FLOORS[usize::from(floors.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            floors
-        });
     let used = program.map(|p| p.used).unwrap_or_default();
-    let mut tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    if let Some(Some(floors)) = &floors {
-        tables.set_floors(floors);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    // With `VICTORY_TABLE_FROM_FIRST=1` the tables' lowest reads are traced on
+    // a thread of their own when a draw first wants them
+    // (`crate::draw::trace_tables`); `whole_tables` never are.
+    if whole_tables && crate::draw::table_from_first() {
+        tables.stand_in();
     }
     Ok(Translated {
         host,
