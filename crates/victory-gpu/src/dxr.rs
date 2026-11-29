@@ -440,8 +440,195 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
     answered
 }
 
+/// `VICTORY_BVH_CENSUS=1` (`crate::bvh_skip::census`): what the title asks
+/// of the builder's batched build, counted from its descs at the call and
+/// written every 5 s ([`census_line`]): the question "what are the
+/// structures built a frame, builds or refits, and are they asked the same
+/// again". The descs are read only: the call goes to the builder as before.
+mod census {
+    use super::*;
+
+    #[derive(Default)]
+    pub(super) struct Census {
+        pub(super) calls: u64,
+        pub(super) elements: u64,
+        /// Elements whose descs could not be read, or are not sensible.
+        pub(super) unread: u64,
+        /// By level (top, bottom), then build or update.
+        pub(super) kinds: [[u64; 2]; 2],
+        /// Updates whose source is their destination (in place), and those
+        /// from another structure.
+        pub(super) in_place: u64,
+        pub(super) from_another: u64,
+        /// Elements that also ask postbuild information.
+        pub(super) postbuilds: u64,
+        /// Updates asked with the same descs (all but the scratch memory,
+        /// and every geometry desc) as the last element into that
+        /// destination: the same request, whatever the buffers hold now.
+        pub(super) same_descs: u64,
+        /// Triangles (or boxes) of bottom-level builds and updates;
+        /// instances of top-level elements.
+        pub(super) triangles: [u64; 2],
+        pub(super) instances: u64,
+        /// The bottom-level update with the most triangles: triangles,
+        /// destination, the most bytes the builder told the title for it.
+        pub(super) largest: Option<(u64, u64, Option<u64>)>,
+        /// Updates' destinations' first pages by `crate::bvh_skip::Place`.
+        pub(super) places: [u64; 4],
+        /// By destination, the last element's descs, hashed.
+        pub(super) last: HashMap<u64, u64>,
+    }
+
+    pub(super) static CENSUS: std::sync::LazyLock<Mutex<Census>> = std::sync::LazyLock::new(Mutex::default);
+
+    /// Destinations remembered, at most.
+    const LAST: usize = 1 << 16;
+
+    /// Triangles (boxes for procedural geometry) of a bottom level's
+    /// geometries.
+    pub(super) fn triangles(geometries: &[Geometry]) -> u64 {
+        geometries
+            .iter()
+            .map(|g| match *g {
+                Geometry::Triangles { index_format, indices, vertices, .. } => {
+                    u64::from(if index_format != 0 && indices > 0 { indices } else { vertices }) / 3
+                }
+                Geometry::Boxes { count, .. } => count,
+            })
+            .sum()
+    }
+
+    /// The element's descs as asked: the build desc but its scratch memory,
+    /// the postbuild count, and every geometry desc (their buffers'
+    /// addresses, not what the buffers hold).
+    pub(super) fn descs_key(element: &[u8], geometries: &[Geometry]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        element[..40].hash(&mut h);
+        element[48..52].hash(&mut h);
+        format!("{geometries:?}").hash(&mut h);
+        h.finish()
+    }
+
+    /// Counts the `n` elements at `descs`.
+    pub(super) fn batched(n: u32, descs: u64) {
+        let Some(bytes) = title_bytes(descs, ELEMENT_BYTES * (n as usize).min(4096)) else {
+            let mut c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+            c.calls += 1;
+            c.unread += u64::from(n);
+            return;
+        };
+        let mut c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        c.calls += 1;
+        for bytes in bytes.chunks_exact(ELEMENT_BYTES) {
+            c.elements += 1;
+            let Some(element) = Element::parse(bytes).filter(|e| e.desc.plausible()) else {
+                c.unread += 1;
+                continue;
+            };
+            let desc = element.desc;
+            let update = desc.inputs.flags & PERFORM_UPDATE != 0;
+            let level = usize::from(!desc.inputs.top);
+            c.kinds[level][usize::from(update)] += 1;
+            if element.postbuilds > 0 {
+                c.postbuilds += 1;
+            }
+            if update {
+                if desc.source == desc.dest {
+                    c.in_place += 1;
+                } else {
+                    c.from_another += 1;
+                }
+                let place = crate::memory::place_of(desc.dest) as usize;
+                c.places[place.min(3)] += 1;
+            }
+            if desc.inputs.top {
+                c.instances += u64::from(desc.inputs.count);
+                continue;
+            }
+            let Some(geometries) = geometries(&desc.inputs) else {
+                c.unread += 1;
+                continue;
+            };
+            let tris = triangles(&geometries);
+            c.triangles[usize::from(update)] += tris;
+            if !update {
+                c.last.remove(&desc.dest);
+                continue;
+            }
+            let key = descs_key(bytes, &geometries);
+            if c.last.insert(desc.dest, key) == Some(key) {
+                c.same_descs += 1;
+            }
+            if c.last.len() > LAST {
+                c.last.clear();
+            }
+            if c.largest.is_none_or(|l| tris > l.0) {
+                let told = TOLD_SIZES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sizes
+                    .get(&desc.inputs.key(&geometries))
+                    .copied();
+                c.largest = Some((tris, desc.dest, told));
+            }
+        }
+    }
+}
+
+/// `VICTORY_BVH_CENSUS=1`: the census of the last 5 s ([`census`]), over
+/// `frames` frames.
+pub(crate) fn census_line(frames: f64) {
+    let mut c = census::CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let last = std::mem::take(&mut c.last);
+    let n = std::mem::take(&mut *c);
+    c.last = last;
+    drop(c);
+    let f = |v: u64| v as f64 / frames.max(1.0);
+    let largest = n.largest.map_or_else(
+        || "none".to_owned(),
+        |(tris, dest, told)| {
+            format!(
+                "{tris} triangles at {dest:#x}, {}, its first page: {:?}",
+                told.map_or_else(|| "its size not told".to_owned(), |t| format!("at most {:.1} MB", t as f64 / 1e6)),
+                crate::memory::place_of(dest)
+            )
+        },
+    );
+    tracing::info!(
+        "what the title asked of the structure builder in the last 5 s (VICTORY_BVH_CENSUS=1): {:.1} batched calls a frame, \
+         {:.1} structures a frame ({:.1} not read); top level: {:.1} builds, {:.1} updates a frame ({:.0} instances a frame); \
+         bottom level: {:.1} builds ({:.0} triangles a frame), {:.1} updates a frame ({:.0} triangles a frame), of the \
+         updates {:.1} in place and {:.1} from another structure, {:.1} asked with the same descs as the last one into \
+         that structure (descs only: what the buffers hold is not looked at); {:.1} asking postbuild information; the \
+         updates' destinations' first pages: {:.1} on the card, {:.1} in the PC's memory, {:.1} elsewhere or not noted, \
+         {:.1} not there; the largest update: {largest}",
+        f(n.calls),
+        f(n.elements),
+        f(n.unread),
+        f(n.kinds[0][0]),
+        f(n.kinds[0][1]),
+        f(n.instances),
+        f(n.kinds[1][0]),
+        f(n.triangles[0]),
+        f(n.kinds[1][1]),
+        f(n.triangles[1]),
+        f(n.in_place),
+        f(n.from_another),
+        f(n.same_descs),
+        f(n.postbuilds),
+        f(n.places[0]),
+        f(n.places[1]),
+        f(n.places[2]),
+        f(n.places[3]),
+    );
+}
+
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`.
 extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void) {
+    if crate::bvh_skip::census() {
+        census::batched(n, descs as u64);
+    }
     let answered = if answers() {
         answer_sizes(this, n, descs as u64)
     } else {
@@ -474,9 +661,12 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
 }
 
 /// The address to bind instead of the builder's own method, when compacted
-/// sizes are answered and this is one of the two methods involved.
+/// sizes are answered or the title's askings are counted
+/// (`VICTORY_BVH_CENSUS=1`), and this is one of the two methods involved.
+/// With the census alone the wrappers only read: the builder is called as
+/// before.
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
-    if !answers() {
+    if !answers() && !crate::bvh_skip::census() {
         return None;
     }
     let (which, wrapper) = wrapper_of(symbol)?;
@@ -704,5 +894,76 @@ mod tests {
             free_slot(s);
         }
         drop(slots);
+    }
+
+    #[test]
+    fn triangles_are_counted_by_indices_else_vertices() {
+        let indexed = triangles(300, 120, 0x7000);
+        let unindexed = Geometry::Triangles {
+            flags: 1,
+            transform: 0,
+            index_format: 0,
+            vertex_format: 6,
+            indices: 0,
+            vertices: 90,
+            index_buffer: 0,
+            vertex_buffer: 0x9000,
+            vertex_stride: 12,
+        };
+        let boxes = Geometry::Boxes {
+            flags: 1,
+            count: 7,
+            boxes: 0xa000,
+            stride: 24,
+        };
+        assert_eq!(census::triangles(&[indexed]), 100);
+        assert_eq!(census::triangles(&[unindexed]), 30);
+        assert_eq!(census::triangles(&[indexed, unindexed, boxes]), 137);
+        assert_eq!(census::triangles(&[]), 0);
+    }
+
+    /// The census counts what the title asks, by kind, and an update asked
+    /// again with the same descs; it changes nothing it reads.
+    #[test]
+    fn the_census_counts_builds_and_updates() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *census::CENSUS.lock().unwrap_or_else(|e| e.into_inner()) = census::Census::default();
+        let geometry = geometry_bytes(300, 120);
+        let at = geometry.as_ptr() as u64;
+        // A bottom-level desc with this source and these flags.
+        let bottom = |dest: u64, source: u64, flags: u32| {
+            let mut d = desc_bytes(dest, flags, 1, at);
+            d[32..40].copy_from_slice(&source.to_le_bytes());
+            element_bytes(&d, 0, 0)
+        };
+        let mut top = desc_bytes(0xd_7000_0000, 0, 5, 0xd_1000_0000);
+        top[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let top = element_bytes(&top, 0, 0);
+        let (a, b) = (0xd_6000_0100, 0xd_6000_4100);
+        let first = [
+            bottom(a, 0, 0x2),                 // a build
+            bottom(b, b, 0x2 | PERFORM_UPDATE), // an update in place
+            bottom(a, b, 0x2 | PERFORM_UPDATE), // an update from another
+            top,
+        ]
+        .concat();
+        let before = first.clone();
+        census::batched(4, first.as_ptr() as u64);
+        assert_eq!(first, before, "the census only reads");
+        // The same update in place again, and one asked otherwise.
+        let second = [bottom(b, b, 0x2 | PERFORM_UPDATE), bottom(a, b, 0x6 | PERFORM_UPDATE)].concat();
+        census::batched(2, second.as_ptr() as u64);
+        let c = std::mem::take(&mut *census::CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+        assert_eq!((c.calls, c.elements, c.unread), (2, 6, 0));
+        assert_eq!(c.kinds, [[1, 0], [1, 4]]);
+        assert_eq!((c.in_place, c.from_another, c.same_descs), (2, 2, 1));
+        assert_eq!((c.instances, c.triangles), (5, [100, 400]));
+        assert_eq!(c.largest.map(|l| l.0), Some(100));
+        // Updates' destinations with no memory module: not there.
+        assert_eq!(c.places, [0, 0, 0, 4]);
+        // Descs that cannot be read are counted as such.
+        census::batched(3, 0);
+        let c = std::mem::take(&mut *census::CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+        assert_eq!((c.calls, c.elements, c.unread), (1, 0, 3));
     }
 }

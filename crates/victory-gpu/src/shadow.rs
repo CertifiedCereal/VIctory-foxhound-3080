@@ -5134,6 +5134,18 @@ impl Shadow {
         self.written.load(Ordering::Relaxed)
     }
 
+    /// For [`by_address`]'s copy of an arena with `VICTORY_ARENA_BUDGET=1`:
+    /// whether the side shaders see is in the card's memory (`Some(false)`:
+    /// in the PC's). `None` for other copies, and with the switch off (which
+    /// keeps no note of it). For `crate::bvh_skip`'s line.
+    pub(crate) fn arena_on_card(&self) -> Option<bool> {
+        match self.card.as_ref()?.arena {
+            Arena::OnCard => Some(true),
+            Arena::Spilled => Some(false),
+            Arena::No => None,
+        }
+    }
+
     /// `bytes` were put into title memory at `address`, and the submission
     /// being prepared copies the same to the copy at that copy's place in its
     /// list: the reference (the CPU's side of a copy in the card's memory, the

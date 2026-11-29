@@ -1462,6 +1462,24 @@ fn size_page(at: u64) {
     SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(at / 4096);
 }
 
+/// Where the page of title memory at `address` is held for the programs
+/// that find memory by address, as the directory names it now: an arena's
+/// page on the card or in the PC's memory (known with
+/// `VICTORY_ARENA_BUDGET=1`), another copy (a title buffer's, or an arena
+/// with that switch off), or none. For `crate::bvh_skip`'s line.
+pub(crate) fn place_of(address: u64) -> crate::bvh_skip::Place {
+    use crate::bvh_skip::Place;
+    let m = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = m.as_ref() else { return Place::Missing };
+    let Some(n) = m.copy_of(address / PAGE) else { return Place::Missing };
+    match m.copies.get(n).map(|c| c.arena_on_card()) {
+        Some(Some(true)) => Place::Card,
+        Some(Some(false)) => Place::Pc,
+        Some(None) => Place::Other,
+        None => Place::Missing,
+    }
+}
+
 /// Whether `[at, at + len)` lies in pages the builder's programs of a size
 /// store in.
 pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {

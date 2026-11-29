@@ -297,8 +297,9 @@ pub fn run(
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     // The builder's two methods get wrappers when compacted sizes are
-    // answered (`VICTORY_BVH_SIZE_ANSWER=1`); every other import binds as
-    // before.
+    // answered (`VICTORY_BVH_SIZE_ANSWER=1`) or its askings are counted
+    // (`VICTORY_BVH_CENSUS=1`, which only reads them); every other import
+    // binds as before.
     #[cfg(windows)]
     let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
@@ -520,7 +521,8 @@ fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
 
 /// Binds imports of the title's acceleration-structure builder to the
 /// wrappers that answer its compacted-size queries, when they are on
-/// (`VICTORY_BVH_SIZE_ANSWER=1` with `VICTORY_BVH_BUILDER=1`; trustno1 #718).
+/// (`VICTORY_BVH_SIZE_ANSWER=1` with `VICTORY_BVH_BUILDER=1`; trustno1 #718),
+/// or that count what it is asked (`VICTORY_BVH_CENSUS=1`).
 #[cfg(windows)]
 struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
 

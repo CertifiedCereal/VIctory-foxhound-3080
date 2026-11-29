@@ -4523,6 +4523,12 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_SKIP=1)");
             return;
         }
+        // The structure builder's copy of a structure onto itself stores back
+        // the bytes it reads: nothing is recorded for it
+        // (`VICTORY_BVH_SKIP_SAME=1`, `crate::bvh_skip`).
+        if self.copy_onto_itself_left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -4601,6 +4607,40 @@ impl State {
         *SKIP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_SKIP").is_some_and(|v| v == "1"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// Whether this dispatch of `p` is the structure builder's copy before a
+    /// refit (`CopyForBVHUpdate`) of a structure onto itself, which is left
+    /// out (`VICTORY_BVH_SKIP_SAME=1`; [`crate::bvh_skip`] says why that is
+    /// exact). With `VICTORY_BVH_CENSUS=1` too the copies are counted, and
+    /// none is left out without the switch. Its views and constant as the
+    /// title set them: what the translated program would be given.
+    fn copy_onto_itself_left_out(&self, p: &HostPipeline) -> bool {
+        if !crate::bvh_skip::watching() || !crate::pipeline::is_builder(self.pipeline as This) {
+            return false;
+        }
+        let Some(stage) = p.stages.first() else {
+            return false;
+        };
+        if stage.shader.hash != crate::bvh_skip::COPY_FOR_UPDATE {
+            return false;
+        }
+        let t = stage.translated();
+        let roots = self.roots_ref(true);
+        let shape = crate::bvh_skip::copy_slots(&t.used, t.threads).map(|(src, dst, constants)| {
+            let view = |slot: u8| match roots.get(usize::from(slot)) {
+                Some(&Root::View(address)) => Some(address),
+                _ => None,
+            };
+            // A word the title did not set reaches the program as 0
+            // ([`Self::user_value`]); a root it did not set is not taken.
+            let c1 = match roots.get(usize::from(constants)) {
+                Some(Root::Constants(words)) => Some(words.get(1).copied().unwrap_or(0)),
+                _ => None,
+            };
+            (view(src), view(dst), c1)
+        });
+        crate::bvh_skip::copy_asked(shape)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`

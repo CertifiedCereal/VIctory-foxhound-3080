@@ -10404,6 +10404,9 @@ impl Meter {
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        // The structure builder's copies left out, and what the title asks
+        // of it (`VICTORY_BVH_SKIP_SAME`, `VICTORY_BVH_CENSUS`): every 5 s.
+        crate::bvh_skip::report();
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
