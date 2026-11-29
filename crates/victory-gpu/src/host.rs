@@ -8484,7 +8484,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    batch.title_wrote(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -8523,8 +8523,10 @@ impl HostList {
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
+                    // (`prepare` writes title memory only there, and only
+                    // if free.)
                     if free {
-                        batch.title_written();
+                        batch.title_wrote(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8670,6 +8672,12 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, with [`keep_ahead`]: title writes at
+/// submission that kept the copies brought up to date ahead they missed,
+/// the copies they kept, those they dropped; title writes into views of
+/// physical pages, which dropped all of them, and the copies those dropped.
+static KEPT_AHEAD: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -8729,6 +8737,17 @@ fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let k: [f64; 5] = std::array::from_fn(|i| KEPT_AHEAD[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    // (Empty without the switch: the line is as it was.)
+    let kept = if keep_ahead() {
+        format!(
+            "; title writes at submission (VICTORY_KEEP_AHEAD=1) {:.1}, which kept {:.0} copies brought up to date ahead and \
+             dropped {:.0}, and {:.1} into views, which dropped all {:.0}",
+            k[0], k[1], k[2], k[3], k[4]
+        )
+    } else {
+        String::new()
+    };
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
         return;
@@ -8737,7 +8756,7 @@ fn submit_split_line(frames: f64) {
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
          in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
-         before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
+         before shader writes{kept}; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
          swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
@@ -8946,6 +8965,42 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+}
+
+/// Whether a buffer copy into title memory at submission (one done there, or
+/// a placed copy's at its place in the lists) lets the copies brought up to
+/// date ahead of the steps ([`Batch::refresh_front`], [`Batch::refresh_ahead`])
+/// whose ranges it does not touch stay so (`VICTORY_KEEP_AHEAD=1`; off by
+/// default: any such write makes every later refresh of the submission count
+/// again). After Vice-Tay PR #388 (0334d5980).
+///
+/// The refreshes in front are done once for all of a submission's lists; a
+/// copy into a few bytes of title memory threw all of them away, and each
+/// copy the later lists refresh was added, flushed and looked at again: in
+/// our runs refreshes took ~22 ms a frame outdoors, 82-89% of them known to
+/// copy nothing.
+///
+/// What is kept is what the write left alone byte for byte, in title
+/// addresses ([`misses`]): those bytes of the copy are still the title's, as
+/// a refresh would find, whichever host copy (window, part, or a second copy
+/// over the same memory) holds them. A write into memory that views of
+/// physical pages show (which other addresses may show too,
+/// `crate::inplace::shown_elsewhere`) drops all of them, as without the
+/// switch, and so does work that may write anywhere (`Step::Run`). Pending
+/// refreshes are still done before the write, and textures are still checked
+/// again after it.
+fn keep_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_KEEP_AHEAD"))
+}
+
+/// Whether a write of title memory `[dst, dst + len)` leaves every byte of
+/// `[from, to)` alone: byte for byte, not by page (a copy beside the write
+/// on its page holds the title's bytes still; the journal, which notes the
+/// page written, has its next refresh look at that page again). A write of
+/// no bytes touches none.
+fn misses(from: usize, to: usize, dst: usize, len: usize) -> bool {
+    len == 0 || to <= dst || dst.saturating_add(len) <= from
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
@@ -9270,6 +9325,38 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.textures.clear();
+    }
+
+    /// Before a step that writes title memory `[dst, dst + len)` and nothing
+    /// else (a buffer copy at submission, a placed copy's destination):
+    /// [`Batch::title_written`], or with [`keep_ahead`] the copies brought up
+    /// to date ahead stay so where the write misses them.
+    fn title_wrote(&mut self, dst: usize, len: usize) {
+        self.title_wrote_keeping(dst, len, keep_ahead());
+    }
+
+    /// [`Batch::title_wrote`], the switch given (`keep`).
+    fn title_wrote_keeping(&mut self, dst: usize, len: usize, keep: bool) {
+        if !keep {
+            self.title_written();
+            return;
+        }
+        // The same bytes may show at other addresses: everything again.
+        if crate::inplace::shown_bytes(dst, len).is_some() {
+            KEPT_AHEAD[3].fetch_add(1, Ordering::Relaxed);
+            KEPT_AHEAD[4].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
+            self.title_written();
+            return;
+        }
+        // What was recorded before the write still reads the title's bytes
+        // of before it.
+        self.flush();
+        let all = self.ahead.len();
+        self.ahead.retain(|_, &mut (from, to)| misses(from, to, dst, len));
+        KEPT_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+        KEPT_AHEAD[1].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
+        KEPT_AHEAD[2].fetch_add((all - self.ahead.len()) as u64, Ordering::Relaxed);
         self.textures.clear();
     }
 
@@ -11980,6 +12067,143 @@ mod refresh_tests {
         });
     }
 
+    /// Whether every byte of each copy is what title memory holds there.
+    fn copies_hold_title_memory(copies: &[(Arc<Shadow>, *mut u8)]) -> Vec<bool> {
+        copies
+            .iter()
+            .map(|(shadow, data)| {
+                let (start, n) = shadow.span();
+                // SAFETY: the test's own title memory and copies.
+                unsafe { std::slice::from_raw_parts(start as usize as *const u8, n as usize) == std::slice::from_raw_parts(*data, n as usize) }
+            })
+            .collect()
+    }
+
+    /// A submission's steps after copies were brought up to date ahead of
+    /// them ([`Batch::refresh_ahead`]): a buffer copy of 50 bytes into title
+    /// memory at `dst` (as `HostList::run_deferred` does it) and the lists'
+    /// refreshes of all of the copies after it. Which copies the refreshes
+    /// do again (instead of finding them up to date ahead), and whether each
+    /// copy then holds what title memory holds.
+    fn ahead_then_title_write(copies: &[(Arc<Shadow>, *mut u8)], dst: usize, keep: bool) -> (Vec<bool>, Vec<bool>) {
+        let spans: Vec<(Arc<Shadow>, usize, usize)> = copies
+            .iter()
+            .map(|(shadow, _)| {
+                let (start, len) = shadow.span();
+                (shadow.clone(), start as usize, (start + len) as usize)
+            })
+            .collect();
+        let asked: Vec<(usize, usize)> = spans.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.2)).collect();
+        crate::watch::ask_once(&asked);
+        let mut batch = Batch::default();
+        for (shadow, from, to) in &spans {
+            Batch::update(shadow, *from, *to);
+            batch.ahead.insert(Arc::as_ptr(shadow) as usize, (*from, *to));
+        }
+        assert!(copies_hold_title_memory(copies).iter().all(|&same| same), "keep {keep}: not up to date ahead");
+        let len = 50;
+        batch.title_wrote_keeping(dst, len, keep);
+        let bytes = [0xA5u8; 50];
+        super::copy_mapped(dst as *mut u8, bytes.as_ptr(), len, true);
+        crate::watch::wrote(dst, len);
+        for (shadow, from, to) in &spans {
+            batch.add(shadow, *from, *to - *from);
+        }
+        let again = spans.iter().map(|s| batch.index.contains_key(&(Arc::as_ptr(&s.0) as usize))).collect();
+        batch.flush();
+        crate::watch::ask_once_end();
+        (again, copies_hold_title_memory(copies))
+    }
+
+    /// `VICTORY_KEEP_AHEAD`, as a submission prepares: copies brought up to
+    /// date ahead of its steps, a buffer copy into title memory and the
+    /// lists' refreshes after it. With the switch only the copies the write
+    /// touches byte for byte are refreshed again: one over its end, a second
+    /// copy of the same memory over its beginning; not one on its page
+    /// apart from it, nor those that end where it begins or begin where it
+    /// ends. With it or without, every copy holds what title memory holds.
+    #[test]
+    fn a_title_write_refreshes_again_only_the_copies_it_touches() {
+        const LEN: usize = 8 * PAGE;
+        for keep in [false, true] {
+            let _one = one_submission();
+            let region = title(LEN, false);
+            for i in 0..LEN {
+                // SAFETY: the test's own title memory.
+                unsafe { ((region + i) as *mut u8).write_volatile((i * 7 + 3) as u8) };
+            }
+            let copy = |from: usize, len: usize| {
+                let data = memory(len);
+                (Shadow::unbacked((region + from) as u64, data, len as u64, false), data)
+            };
+            // The write: [2 * PAGE + 50, 2 * PAGE + 100).
+            let copies = [
+                copy(0, 2 * PAGE + 100),
+                copy(2 * PAGE + 200, PAGE),
+                copy(5 * PAGE, 3 * PAGE),
+                copy(PAGE, PAGE + 51),
+                copy(2 * PAGE, 50),
+                copy(2 * PAGE + 100, 100),
+            ];
+            let touched = vec![true, false, false, true, false, false];
+            let (again, same) = ahead_then_title_write(&copies, region + 2 * PAGE + 50, keep);
+            assert_eq!(again, if keep { touched } else { vec![true; copies.len()] }, "keep {keep}");
+            assert!(same.iter().all(|&s| s), "keep {keep}: copies that differ from title memory {same:?}");
+        }
+    }
+
+    /// `VICTORY_KEEP_AHEAD` and memory the title shows twice: a section in
+    /// two views, a copy over each and one of private memory. A buffer copy
+    /// into the first view writes bytes the second view shows at addresses
+    /// the second copy's range holds, though none of the write's own: with
+    /// the switch too, every copy is refreshed again, and each holds what
+    /// title memory holds.
+    #[test]
+    fn a_title_write_into_a_view_refreshes_every_copy_again() {
+        const LEN: usize = 4 * PAGE;
+        for keep in [false, true] {
+            let _one = one_submission();
+            // SAFETY: a section of our own in two views, told of as the
+            // runtime does.
+            let (first, second) = unsafe {
+                let section =
+                    CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+                let first = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+                let second = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+                assert!(first != 0 && second != 0 && first != second);
+                crate::title_memory_section(section as usize, LEN as u64, true);
+                for at in [first, second] {
+                    crate::title_memory_remapped(at, LEN);
+                    crate::title_memory_view(at, LEN, section as usize, 0);
+                }
+                (first, second)
+            };
+            let private = title(LEN, false);
+            for i in 0..LEN {
+                // SAFETY: the test's own title memory.
+                unsafe {
+                    ((first + i) as *mut u8).write_volatile((i * 5 + 1) as u8);
+                    ((private + i) as *mut u8).write_volatile((i * 3 + 2) as u8);
+                }
+            }
+            let copy = |at: usize, len: usize| {
+                let data = memory(len);
+                (Shadow::unbacked(at as u64, data, len as u64, false), data)
+            };
+            let dst = first + PAGE + 100;
+            let copies = [copy(first + 2 * PAGE, 2 * PAGE), copy(second, 3 * PAGE), copy(private, LEN)];
+            // By address the second copy's range misses the write; the bytes
+            // it shows do not.
+            let (start, len) = copies[1].0.span();
+            assert!(super::misses(start as usize, (start + len) as usize, dst, 50));
+            let (again, same) = ahead_then_title_write(&copies, dst, keep);
+            assert_eq!(again, vec![true; copies.len()], "keep {keep}");
+            assert!(same.iter().all(|&s| s), "keep {keep}: copies that differ from title memory {same:?}");
+            // SAFETY: the second view shows the write.
+            assert_eq!(unsafe { ((second + PAGE + 100) as *const u8).read_volatile() }, 0xA5);
+        }
+    }
+
     /// A copy in the card's memory, with the card's side and the sends to it
     /// played by the test.
     struct Carded {
@@ -12494,6 +12718,80 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    /// `VICTORY_KEEP_AHEAD`'s test of a range against a title write, byte
+    /// for byte: touching ends are apart, one shared byte is a hit, a write
+    /// of nothing misses everything, and nothing overflows at the top of
+    /// the address space.
+    #[test]
+    fn a_range_misses_a_write_only_when_no_byte_is_shared() {
+        use super::misses;
+        // The range [100, 200).
+        let cases = [
+            // (dst, len, misses)
+            (50, 50, true),   // [50, 100): ends where the range begins
+            (50, 51, false),  // [50, 101): its first byte
+            (199, 1, false),  // its last byte
+            (200, 10, true),  // begins where the range ends
+            (120, 10, false), // inside
+            (0, 1000, false), // over all of it
+            (150, 0, true),   // no bytes
+            (100, 0, true),
+            (0, 0, true),
+        ];
+        for (dst, len, expect) in cases {
+            assert_eq!(misses(100, 200, dst, len), expect, "write [{dst}, {dst}+{len}) and range [100, 200)");
+        }
+        // A write running to the top of the address space.
+        assert!(!misses(usize::MAX - 10, usize::MAX, usize::MAX - 5, usize::MAX));
+        assert!(misses(0, 100, usize::MAX - 5, usize::MAX));
+        // An empty range inside a write counts as touched (kept out: it is
+        // only refreshed again).
+        assert!(!misses(150, 150, 100, 100));
+    }
+
+    /// `VICTORY_KEEP_AHEAD`: a title write drops only the copies brought up
+    /// to date ahead whose ranges hold one of its bytes, whichever copy
+    /// (two host copies over the same title memory are each dropped); without
+    /// the switch, all of them. Textures are checked again either way.
+    #[test]
+    fn a_title_write_drops_only_the_ranges_ahead_it_touches() {
+        // Memory no view of physical pages shows (nor any memory at all):
+        // nothing shows these bytes elsewhere.
+        const AT: usize = 0x7f00_0000_0000;
+        assert!(crate::inplace::shown_bytes(AT, 0x1000).is_none(), "the test's addresses are a view");
+        let ahead = [
+            (1, (AT, AT + 100)),
+            (2, (AT + 100, AT + 200)),
+            (3, (AT + 150, AT + 300)),
+            (4, (AT + 300, AT + 400)),
+            // A second host copy over the memory of 2 and 3.
+            (5, (AT + 50, AT + 250)),
+        ];
+        for keep in [false, true] {
+            let mut batch = Batch::default();
+            batch.ahead.extend(ahead);
+            let texture = Arc::new(1u32);
+            assert!(batch.texture_due(&texture));
+            // Bytes [AT + 120, AT + 160): 2's, 3's and 5's.
+            batch.title_wrote_keeping(AT + 120, 40, keep);
+            let left = |batch: &Batch| {
+                let mut left: Vec<usize> = batch.ahead.keys().copied().collect();
+                left.sort_unstable();
+                left
+            };
+            assert_eq!(left(&batch), if keep { vec![1, 4] } else { vec![] }, "keep {keep}");
+            assert!(batch.texture_due(&texture));
+            // A write of nothing drops nothing.
+            batch.title_wrote_keeping(AT + 50, 0, keep);
+            assert_eq!(left(&batch), if keep { vec![1, 4] } else { vec![] });
+            // The last byte of 1 and the first of 4, one byte each.
+            batch.title_wrote_keeping(AT + 99, 1, keep);
+            assert_eq!(left(&batch), if keep { vec![4] } else { vec![] });
+            batch.title_wrote_keeping(AT + 300, 1, keep);
+            assert!(batch.ahead.is_empty());
+        }
     }
 
     /// The hashing a submission does for textures in physical-page memory,
