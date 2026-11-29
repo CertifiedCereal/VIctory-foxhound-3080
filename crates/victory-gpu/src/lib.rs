@@ -18,7 +18,9 @@
 #[cfg(windows)]
 mod ahead;
 mod ambient;
-#[cfg(all(windows, feature = "diagnostics"))]
+// (In release builds too: saved frames with VICTORY_CAPTURE for picture checks; the rest of it stays diag-only.)
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod capture;
 #[cfg(windows)]
 mod compose;
