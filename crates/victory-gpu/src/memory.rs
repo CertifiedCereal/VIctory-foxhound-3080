@@ -511,9 +511,17 @@ impl Memory {
     /// made by ([`crate::shadow::by_address`]: under 97 hundredths of the
     /// budget; past it the arena lies in the PC's memory and every step of
     /// every ray crosses the bus). Asked once a frame.
+    /// With `VICTORY_ARENA_BUDGET=1` that rule is the texture queue's line
+    /// ([`crate::resource::card_copy_fits`]).
     fn card_room(&mut self) -> bool {
         *self.room.get_or_insert_with(|| {
-            host().and_then(|h| h.video_memory()).is_none_or(|[budget, used, ..]| used + ARENA < budget / 100 * 97)
+            host().and_then(|h| h.video_memory()).is_none_or(|[budget, used, ..]| {
+                if crate::shadow::arena_budget() {
+                    crate::resource::card_copy_fits(budget, used, ARENA)
+                } else {
+                    used + ARENA < budget / 100 * 97
+                }
+            })
         })
     }
 
@@ -1141,6 +1149,15 @@ impl Memory {
             wanted[1],
             wanted[0]
         );
+        if crate::shadow::arena_budget() {
+            let (on_card, spilled, most) = crate::shadow::arena_bytes();
+            tracing::info!(
+                on_card_mb = on_card >> 20,
+                most_mb = most >> 20,
+                shared_mb = spilled >> 20,
+                "title memory by address: the arenas' copies on the card, of at most so much, and in the PC's memory (VICTORY_ARENA_BUDGET=1)"
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
