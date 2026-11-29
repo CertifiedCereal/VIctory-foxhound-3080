@@ -112,6 +112,20 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
 }
 
+/// What [`Shadow::compare_with_title`] found: bytes compared, those that
+/// differ and the first of them (a title address), whether title memory
+/// changed while it was looked at (its differing bytes are then not
+/// counted), and what kind of copy it is.
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct TitleCompare {
+    pub(crate) compared: usize,
+    pub(crate) differing: usize,
+    pub(crate) first: usize,
+    pub(crate) moving: bool,
+    pub(crate) on_the_card: bool,
+    pub(crate) window: bool,
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -4665,6 +4679,67 @@ impl Shadow {
         }
     }
 
+    /// Diagnostic (`VICTORY_KEEP_AHEAD_CHECK=1`, `crate::host`): up to
+    /// `most` bytes of `[from, to)` (title addresses, within the copy), from
+    /// a place `pick` chooses, compared with title memory, without the
+    /// ranges shaders of submissions not yet copied back may be writing
+    /// (`pending`). Changes nothing: title memory that is not mapped is left
+    /// out (and not made so), as is a copy that holds no bytes of its own
+    /// (in place). `None` if nothing could be compared.
+    pub(crate) fn compare_with_title(&self, from: usize, to: usize, pick: usize, most: usize) -> Option<TitleCompare> {
+        thread_local! {
+            static ROOM: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        if self.place.is_some() || self.data.is_null() || most == 0 {
+            return None;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return None;
+        }
+        let n = most.min(to - from);
+        let at = from + pick % (to - from - n + 1);
+        let pieces = {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let near: Vec<(usize, usize)> = pending.iter().copied().filter(|&(a, e)| a < at + n && e > at).collect();
+            outside(at, at + n, near)
+        };
+        ROOM.with_borrow_mut(|(title, again)| {
+            let mut out = TitleCompare { on_the_card: self.card.is_some(), window: self.window, ..Default::default() };
+            let mut any = false;
+            for (a, b) in pieces {
+                let len = b - a;
+                title.resize(len, 0);
+                if !crate::host::read_into_quietly(a as *const u8, &mut title[..len]) {
+                    continue;
+                }
+                // SAFETY: inside the copy's mapping (clamped to it above).
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(a - start).cast_const(), len) };
+                any = true;
+                out.compared += len;
+                if held == &title[..len] {
+                    continue;
+                }
+                // Looked at again: title memory that changed meanwhile is a
+                // writer at work, not a copy left behind.
+                again.resize(len, 0);
+                if !crate::host::read_into_quietly(a as *const u8, &mut again[..len]) || again[..len] != title[..len] {
+                    out.moving = true;
+                    continue;
+                }
+                let mut differs = held.iter().zip(&title[..len]).enumerate().filter(|(_, (h, t))| h != t).map(|(i, _)| i);
+                if let Some(first) = differs.next() {
+                    if out.differing == 0 {
+                        out.first = a + first;
+                    }
+                    out.differing += 1 + differs.count();
+                }
+            }
+            any.then_some(out)
+        })
+    }
+
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
@@ -5391,6 +5466,53 @@ impl Shadow {
             *at = (*at).max(now);
         }
         held
+    }
+}
+
+#[cfg(test)]
+mod title_compare_tests {
+    use super::Shadow;
+
+    /// `VICTORY_KEEP_AHEAD_CHECK`'s compare: a copy that holds what title
+    /// memory holds compares equal; bytes the title changed with nothing
+    /// told differ, counted one by one from the first; a window of a range
+    /// at a picked place; ranges shaders may be writing are left out; a
+    /// range outside the copy compares nothing. Nothing is changed.
+    #[test]
+    fn a_copy_is_compared_with_title_memory_byte_for_byte() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 64 << 10;
+        // SAFETY (all blocks): plain allocations of the test's own.
+        let (title, data) = unsafe {
+            let alloc = || VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            (alloc(), alloc() as *mut u8)
+        };
+        for i in 0..LEN {
+            unsafe {
+                ((title + i) as *mut u8).write((i * 13 + 1) as u8);
+                data.add(i).write((i * 13 + 1) as u8);
+            }
+        }
+        let shadow = Shadow::unbacked(title as u64, data, LEN as u64, false);
+        let all = || shadow.compare_with_title(title, title + LEN, 0, LEN).unwrap();
+        let r = all();
+        assert_eq!((r.compared, r.differing, r.moving), (LEN, 0, false));
+        for at in [100, 101, 5000] {
+            unsafe { ((title + at) as *mut u8).write(!((at * 13 + 1) as u8)) };
+        }
+        let r = all();
+        assert_eq!((r.compared, r.differing, r.first, r.moving), (LEN, 3, title + 100, false));
+        // 64 bytes from offset 70 (70 % (LEN - 64 + 1)): two of them.
+        let r = shadow.compare_with_title(title, title + LEN, 70, 64).unwrap();
+        assert_eq!((r.compared, r.differing, r.first), (64, 2, title + 100));
+        // A range shaders may be writing, over two of them.
+        shadow.pending.lock().unwrap().push((title + 96, title + 112));
+        let r = all();
+        assert_eq!((r.compared, r.differing, r.first), (LEN - 16, 1, title + 5000));
+        shadow.pending.lock().unwrap().clear();
+        assert!(shadow.compare_with_title(title + LEN, title + 2 * LEN, 0, LEN).is_none());
+        // The copy's bytes were left as they were.
+        assert_eq!(unsafe { data.add(100).read() }, (100 * 13 + 1) as u8);
     }
 }
 

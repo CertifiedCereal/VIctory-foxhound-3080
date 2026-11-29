@@ -6499,6 +6499,9 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        // (VICTORY_KEEP_AHEAD_CHECK=1: what is still counted as brought up
+        // to date ahead, against title memory.)
+        batch.check_ahead(1);
         crate::watch::ask_once_end();
         split.part(2);
         stage.next("submit: snapshots");
@@ -8678,6 +8681,71 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// physical pages, which dropped all of them, and the copies those dropped.
 static KEPT_AHEAD: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the last check line ([`keep_ahead_check_line`]), per place the copies
+/// brought up to date ahead are checked ([`Batch::check_ahead`]: 0 just
+/// before a title write, 1 after a submission's last refreshes): looks, the
+/// copies ahead at them, copies compared, those with a byte that differs,
+/// bytes compared, bytes that differ, copies whose title memory changed
+/// while looked at (not counted as differing), copies not comparable.
+static AHEAD_CHECK: [[std::sync::atomic::AtomicU64; 8]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
+
+/// Nanoseconds [`Batch::check_ahead`] took since the last check line, and the
+/// number of its looks since the start (which copies and bytes it takes).
+static AHEAD_CHECK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AHEAD_CHECK_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostic, in every build (`VICTORY_KEEP_AHEAD_CHECK=1`; off by default,
+/// for test runs): whether the copies counted as brought up to date ahead
+/// ([`Batch::ahead`]) hold what title memory holds, looked at where they are
+/// last relied on ([`Batch::check_ahead`]), with [`keep_ahead`] on or off.
+/// A sample: at most `VICTORY_KEEP_AHEAD_CHECK_COPIES` copies a look (32; 0:
+/// all) and `VICTORY_KEEP_AHEAD_CHECK_KB` KiB of each (4), at a place that
+/// moves from look to look. Read only: nothing found is put right.
+fn ahead_check() -> Option<(usize, usize)> {
+    static ON: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let number = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        crate::switch::on("VICTORY_KEEP_AHEAD_CHECK")
+            .then(|| (number("VICTORY_KEEP_AHEAD_CHECK_COPIES", 32), number("VICTORY_KEEP_AHEAD_CHECK_KB", 4).max(1) << 10))
+    })
+}
+
+/// The check's line ([`ahead_check`]), every 5 seconds: per frame over them.
+fn keep_ahead_check_line(frames: f64) {
+    let Some((copies, bytes)) = ahead_check() else {
+        return;
+    };
+    static SINCE: Mutex<(Option<std::time::Instant>, f64)> = Mutex::new((None, 0.0));
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    since.1 += frames;
+    let began = *since.0.get_or_insert_with(std::time::Instant::now);
+    let seconds = began.elapsed().as_secs_f64();
+    if seconds < 5.0 {
+        return;
+    }
+    let frames = since.1.max(1.0);
+    *since = (Some(std::time::Instant::now()), 0.0);
+    drop(since);
+    let at = |point: usize| -> String {
+        let c: [f64; 8] = std::array::from_fn(|i| AHEAD_CHECK[point][i].swap(0, Ordering::Relaxed) as f64 / frames);
+        format!(
+            "{:.1} copies compared of {:.0} ahead in {:.1} looks, {:.2} with a byte that differs, {:.0} bytes that differ of {:.0} \
+             compared, {:.2} left out as title memory changed while looked at, {:.1} not comparable",
+            c[2], c[1], c[0], c[3], c[5], c[4], c[6], c[7]
+        )
+    };
+    let (before, end) = (at(0), at(1));
+    let ms = AHEAD_CHECK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    tracing::info!(
+        "copies brought up to date ahead, checked against title memory (VICTORY_KEEP_AHEAD_CHECK=1, VICTORY_KEEP_AHEAD {}), \
+         per frame over the last {seconds:.0} s: just before title writes {before}; after the last refreshes of a submission {end}; \
+         the check took {ms:.2} ms (a sample: at most {} copies a look, {} KiB of each)",
+        if keep_ahead() { "on" } else { "off" },
+        if copies == 0 { "all".to_string() } else { copies.to_string() },
+        bytes >> 10,
+    );
+}
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -9324,8 +9392,84 @@ impl Batch {
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
+        self.check_ahead(0);
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// [`ahead_check`]: a sample of the copies in [`Batch::ahead`] compared
+    /// with title memory over their ranges, changing nothing. `point` 0: just
+    /// before a title write (after the pending refreshes), where they are
+    /// dropped or kept; 1: after the submission's last refreshes, the last
+    /// place they are relied on.
+    fn check_ahead(&self, point: usize) {
+        if let Some((most, bytes)) = ahead_check() {
+            self.check_ahead_with(point, most, bytes);
+        }
+    }
+
+    /// [`Batch::check_ahead`], at most `most` copies (0: all) and `bytes` of
+    /// each.
+    fn check_ahead_with(&self, point: usize, most: usize, bytes: usize) {
+        if self.ahead.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let c = &AHEAD_CHECK[point];
+        let n = self.ahead.len();
+        c[0].fetch_add(1, Ordering::Relaxed);
+        c[1].fetch_add(n as u64, Ordering::Relaxed);
+        let round = AHEAD_CHECK_ROUND.fetch_add(1, Ordering::Relaxed) as usize;
+        // Every `stride`-th, from a place that moves from look to look.
+        let take = if most == 0 { n } else { most.min(n) };
+        let stride = (n / take).max(1);
+        let (mut compared, mut differing, mut bytes_compared, mut bytes_differing, mut moving, mut not) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        for (&key, &(from, to)) in self.ahead.iter().skip(round % stride).step_by(stride).take(take) {
+            // The copy, as the submission's spans hold it.
+            let Some(shadow) = self.spans_at.get(&key).and_then(|&at| self.spans.get(at)).map(|s| &s.0).filter(|s| std::sync::Arc::as_ptr(s) as usize == key)
+            else {
+                not += 1;
+                continue;
+            };
+            let pick = round.wrapping_mul(bytes).wrapping_add(key >> 4).wrapping_mul(0x9E37_79B1);
+            let Some(found) = shadow.compare_with_title(from, to, pick, bytes) else {
+                not += 1;
+                continue;
+            };
+            compared += 1;
+            bytes_compared += found.compared as u64;
+            moving += u64::from(found.moving);
+            if found.differing == 0 {
+                continue;
+            }
+            differing += 1;
+            bytes_differing += found.differing as u64;
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if said <= 32 || said.is_power_of_two() {
+                let (start, len) = shadow.span();
+                tracing::warn!(
+                    said,
+                    at = if point == 0 { "just before a title write" } else { "after the last refreshes" },
+                    copy = format_args!("{start:#x}+{len:#x}"),
+                    ahead = format_args!("{from:#x}..{to:#x}"),
+                    first = format_args!("{:#x}", found.first),
+                    differing = found.differing,
+                    compared = found.compared,
+                    on_the_card = found.on_the_card,
+                    window = found.window,
+                    in_a_view = crate::inplace::shown_bytes(found.first, 1).is_some(),
+                    keep_ahead = keep_ahead(),
+                    "a copy counted as brought up to date ahead differs from title memory (VICTORY_KEEP_AHEAD_CHECK=1)"
+                );
+            }
+        }
+        for (i, v) in [(2, compared), (3, differing), (4, bytes_compared), (5, bytes_differing), (6, moving), (7, not)] {
+            if v != 0 {
+                c[i].fetch_add(v, Ordering::Relaxed);
+            }
+        }
+        AHEAD_CHECK_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Before a step that writes title memory `[dst, dst + len)` and nothing
@@ -9352,6 +9496,7 @@ impl Batch {
         // What was recorded before the write still reads the title's bytes
         // of before it.
         self.flush();
+        self.check_ahead(0);
         let all = self.ahead.len();
         self.ahead.retain(|_, &mut (from, to)| misses(from, to, dst, len));
         KEPT_AHEAD[0].fetch_add(1, Ordering::Relaxed);
@@ -9776,6 +9921,17 @@ fn zero(to: *mut u8, n: usize) {
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
+}
+
+/// [`read_into`] that changes nothing (for checks): title memory the runtime
+/// maps lazily and has not made real reads as not there, and is not made so.
+pub(crate) fn read_into_quietly(src: *const u8, dst: &mut [u8]) -> bool {
+    // (Views in the runtime's books alone are read from their pages, as
+    // `read` does: no view is made.)
+    if crate::watch::soft().is_some() {
+        return read(src, dst.as_mut_ptr(), dst.len());
+    }
+    read_plain(src, dst.as_mut_ptr(), dst.len())
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
@@ -10225,6 +10381,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        keep_ahead_check_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -12202,6 +12359,51 @@ mod refresh_tests {
             // SAFETY: the second view shows the write.
             assert_eq!(unsafe { ((second + PAGE + 100) as *const u8).read_volatile() }, 0xA5);
         }
+    }
+
+    /// `VICTORY_KEEP_AHEAD_CHECK`: of two copies counted as brought up to
+    /// date ahead, the one whose title memory changed with nothing told is
+    /// found, byte for byte, at the place asked about; the copies are left
+    /// as they were (the check puts nothing right).
+    #[test]
+    fn the_ahead_check_finds_a_copy_title_memory_left_behind() {
+        use std::sync::atomic::Ordering;
+        const LEN: usize = 2 * PAGE;
+        let region = title(LEN, false);
+        let copy = |from: usize, len: usize| {
+            let data = memory(len);
+            for i in 0..len {
+                // SAFETY: the test's own title memory and copy.
+                unsafe {
+                    ((region + from + i) as *mut u8).write_volatile((i * 3 + from) as u8);
+                    data.add(i).write((i * 3 + from) as u8);
+                }
+            }
+            (Shadow::unbacked((region + from) as u64, data, len as u64, false), data)
+        };
+        let copies = [copy(0, PAGE), copy(PAGE, PAGE)];
+        let mut batch = Batch::default();
+        for (shadow, _) in &copies {
+            let (start, len) = shadow.span();
+            let key = Arc::as_ptr(shadow) as usize;
+            batch.spans_at.insert(key, batch.spans.len());
+            batch.spans.push((shadow.clone(), start as usize, (start + len) as usize));
+            batch.ahead.insert(key, (start as usize, (start + len) as usize));
+        }
+        // Two bytes of the second copy's memory, with nothing told.
+        for at in [PAGE + 10, PAGE + 11] {
+            // SAFETY: the test's own title memory.
+            unsafe { ((region + at) as *mut u8).write_volatile(!((at - PAGE) * 3 + PAGE) as u8) };
+        }
+        let counts = || -> Vec<u64> { super::AHEAD_CHECK[1].iter().map(|c| c.load(Ordering::Relaxed)).collect() };
+        let before = counts();
+        batch.check_ahead_with(1, 0, PAGE);
+        let after: Vec<u64> = counts().iter().zip(&before).map(|(a, b)| a - b).collect();
+        // Looks, copies ahead, compared, differing, bytes compared, bytes
+        // differing, title memory moving, not comparable.
+        assert_eq!(after, vec![1, 2, 2, 1, 2 * PAGE as u64, 2, 0, 0]);
+        // SAFETY: the test's own copy.
+        assert_eq!(unsafe { copies[1].1.add(10).read() }, (10 * 3 + PAGE) as u8);
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it
