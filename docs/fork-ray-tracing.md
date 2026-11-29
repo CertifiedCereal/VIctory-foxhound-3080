@@ -102,6 +102,7 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
 | `VICTORY_ARENA_BUDGET=1` | the arenas (and every other copy by address) count against that most alone, counted down when they go, and go to the card only under the texture queue's line; off, they take the windows' card room (`crate::shadow::arena_budget`, trustno1 #971; off by default) |
+| `VICTORY_MEMORY_OWNED=1` | the arenas and the directory are taken out of the kernel's write-watch askings: `memory.rs` tells the journal each of its writes (`watch::own`, `owner_wrote`, `owner_told`; trustno1 #1062; off by default) |
 | `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
 

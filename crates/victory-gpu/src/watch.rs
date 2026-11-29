@@ -97,6 +97,105 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// Page ranges `(first, last)` of memory of ours that only its owner writes,
+/// and whose owner tells every write ([`owner_wrote`], [`owner_told`]): the
+/// kernel is not asked about them, the journal alone answers.
+///
+/// The arenas of title memory by address (`crate::memory`) are such memory:
+/// 64 MiB each, 18-21 of them with the title's ray tracing on, and every
+/// list that reaches them refreshes all of them whole. Asked of the kernel
+/// that was 5-9 GB of page tables walked a frame, 6.5-11 ms of the
+/// submitting thread (i7-13700K, the office and the boat of the opening;
+/// the time follows the megabytes, not the number of askings), to find the
+/// few pages `crate::memory` itself had just written (trustno1 #1062).
+static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Whether memory of ours is taken out of the kernel's askings when its
+/// owner tells its writes (`VICTORY_MEMORY_OWNED=1`; off by default: asked
+/// of the kernel, as before. Theirs: on unless `0`).
+fn owned_on() -> bool {
+    #[cfg(test)]
+    if OWNED_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_OWNED").is_some_and(|v| v == "1"))
+}
+
+/// The tests' switch for [`owned_on`] (the variable is read once a process).
+#[cfg(test)]
+static OWNED_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `[start, start + len)` (whole pages) is written by its owner alone from
+/// here on, and every write of it is told with [`owner_wrote`] or
+/// [`owner_told`], after the bytes are in. Whether it was taken: if not
+/// (the switch off), the kernel goes on answering.
+pub(crate) fn own(start: usize, len: usize) -> bool {
+    if !owned_on() || len == 0 || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return false;
+    }
+    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    owned.push((start / PAGE, (start + len) / PAGE));
+    true
+}
+
+/// [`own`] undone: the memory is given back.
+pub(crate) fn disown(start: usize) {
+    if !owned_on() {
+        return;
+    }
+    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    owned.retain(|r| r.0 != start / PAGE);
+}
+
+/// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
+fn owned(first: usize, last: usize) -> bool {
+    if !owned_on() {
+        return false;
+    }
+    let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
+    owned.iter().any(|&(a, b)| a <= first && last <= b)
+}
+
+/// The owner of memory wrote `[at, at + len)` of it: noted as a write found
+/// by an asking of its own, so the refreshes that follow copy it. For memory
+/// that is not [`own`]ed this is [`wrote`] (what the callers did before).
+///
+/// Called after the bytes are in. A copy that began before them took its
+/// asking's number before this one was counted, so it finds the pages
+/// written since and takes them again; one that began after has the bytes.
+pub(crate) fn owner_wrote(at: usize, len: usize) {
+    if !owner_told(at, len) {
+        wrote(at, len);
+    }
+}
+
+/// [`owner_wrote`] for a write the kernel was left to find before: of memory
+/// that is not [`own`]ed nothing is noted (so with the switch off, nothing
+/// changes). Whether it was noted.
+pub(crate) fn owner_told(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let (first, last) = (at / PAGE, (at + len).div_ceil(PAGE));
+    if !owned(first, last) {
+        return false;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    // As in `wrote`: what is copied from now on is copied after this write.
+    if j.kept {
+        j.ahead_asked = now;
+    }
+    for page in first..last {
+        let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
+        let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
+        let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
+        j.note(page, parts, now);
+    }
+    true
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,
@@ -413,6 +512,8 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        // Nor memory whose owner tells its writes.
+        .filter(|&(first, last)| !owned(first, last))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -663,6 +764,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut written = Vec::new();
     for (first, last) in alone {
         if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+            && !owned(first, last)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
@@ -754,10 +856,12 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return Some((j.ahead_asked, of(&j)));
+    }
+    // Its owner tells its writes: an asking of its own, with nothing asked.
+    owned(first, last).then(|| (next_asking(), of(&j)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -778,6 +882,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
+    }
+    // Memory of ours whose owner tells its writes: the journal has them.
+    if owned(first, last) {
+        let j = journal();
+        return Some((next_asking(), of(&j)));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -858,6 +967,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    let known = known || owned(first, last);
     let j = journal();
     if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
         return false;
@@ -4495,6 +4605,45 @@ mod tests {
         crate::titlewrite::ON_IN_TEST.set(false);
         drop_views(section, &[one, two], SIZE);
         crate::title_memory_section_gone(section);
+    }
+
+    /// Memory whose owner tells its writes (`VICTORY_MEMORY_OWNED=1`) is
+    /// answered from the journal: nothing asks the kernel or reads it.
+    #[test]
+    fn memory_its_owner_tells_of_is_answered_without_the_kernel() {
+        OWNED_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+        // No memory is there: nothing may ask the kernel or read it.
+        let start = 0x7e00_0000_0000usize;
+        let len = 4 * PAGE;
+        assert!(own(start, len));
+        let (first, pages) = writes(start, start + len, false).expect("answered from the journal");
+        assert!(pages.is_empty());
+        assert!(asked(start + PAGE, start + 2 * PAGE).is_some());
+        // A copy that took its pages at `first` holds all of it.
+        assert!(nothing_new(start, start + len, start / PAGE, &[first; 4], 0));
+
+        // Bytes 0x1100..0x2100 of the second page: its parts 1 and 2.
+        owner_wrote(start + PAGE + 0x1100, 0x1000);
+        let (second, pages) = writes(start, start + len, false).expect("answered from the journal");
+        assert_eq!(pages.len(), 1);
+        let (page, write) = pages[0];
+        assert_eq!(page, start / PAGE + 1);
+        assert!(first < write && write < second);
+        assert_eq!(parts_written(&[(page, first)]), [0b110]);
+        assert!(!nothing_new(start, start + len, start / PAGE, &[first; 4], 0));
+        assert!(nothing_new(start, start + len, start / PAGE, &[second; 4], 0));
+
+        // A write across two pages is told of both; a range that is only
+        // partly owned is not owned; a write told of memory that is not
+        // owned notes nothing.
+        assert!(owner_told(start + 3 * PAGE - 4, 8));
+        let (_, pages) = writes(start, start + len, false).expect("answered from the journal");
+        assert_eq!(pages.iter().map(|p| p.0 - start / PAGE).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(!owned(start / PAGE + 3, start / PAGE + 5));
+        assert!(!owner_told(start + 4 * PAGE, 8));
+
+        disown(start);
+        assert!(!owned(start / PAGE, start / PAGE + 1));
     }
 
     /// Of a page taken before, what is taken again is the kernel's pages
