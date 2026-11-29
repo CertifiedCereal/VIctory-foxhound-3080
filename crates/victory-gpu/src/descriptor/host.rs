@@ -2203,7 +2203,12 @@ mod title_count {
     pub(super) const TRIMMED_TABLES: usize = 15;
     pub(super) const TRIMMED: usize = 16;
     pub(super) const KEPT: usize = 17;
-    pub(super) const COUNT: usize = 23;
+    /// Tables made again in a list for a program that reads lower than the
+    /// one that made them, and of those, the ones that taught that one's
+    /// group to trim less (`crate::draw::TableGroup` `trim_cap`).
+    pub(super) const MADE_AGAIN: usize = 24;
+    pub(super) const TAUGHT: usize = 25;
+    pub(super) const COUNT: usize = 26;
 }
 
 /// What the title does with the high slots of its view heap (from
@@ -2914,6 +2919,16 @@ impl HostHeap {
     /// shader names, in the dynamic slots of all but the first `trimmed`
     /// (`crate::draw::table_from_first`); `cbv`: it holds a constant buffer
     /// (else it was made afresh because it reaches past the slots kept).
+    /// A table made in a list for one program was made again for another that
+    /// reads it from lower down; `taught`: the first's group trims less from
+    /// now on.
+    pub(crate) fn title_made_again(&self, taught: bool) {
+        if let Some(u) = &self.title_use {
+            u.add(title_count::MADE_AGAIN, 1);
+            u.add(title_count::TAUGHT, u64::from(taught));
+        }
+    }
+
     pub(crate) fn title_fresh(&self, first: Option<u32>, n: u32, cbv: bool, lead: u32, trimmed: u32, why: Option<crate::draw::Kept>) {
         let Some(u) = &self.title_use else {
             return;
@@ -2984,16 +2999,20 @@ impl HostHeap {
         let trimmed = if crate::draw::table_from_first() {
             let f = crate::draw::TABLE_FLOORS.each_ref().map(|n| n.load(Relaxed));
             // (In the order of `crate::draw::Kept`.)
-            let [untraced, failed, stand_in, computed, below, other] = std::array::from_fn(|i| per(c[KEPT + i]));
+            let [untraced, failed, stand_in, computed, below, shared, other] = std::array::from_fn(|i| per(c[KEPT + i]));
             format!(
                 "; VICTORY_TABLE_FROM_FIRST=1: {:.1} tables per frame made from the first descriptor their shader reads, {:.0} slots \
                  per frame not taken; slots per frame before a named entry taken all the same: {untraced:.0} of programs not traced \
                  yet, {failed:.0} whose trace failed, {stand_in:.0} of the indirect-light stand-in's, {computed:.0} of tables read at an \
                  offset the code computes (or below 0, or picked by a root constant), {below:.0} the code reads below its first named \
-                 entry, {other:.0} other; since the start {} programs asked to be traced (beside the frames), {} traced in {:.1} s \
-                 ({:.1} ms each), {} failed, {} waiting; {} tables whose lowest read is known, {} read at an offset the code computes",
+                 entry, {shared:.0} of tables programs that read lower share, {other:.0} other; {:.2} tables per frame made again in a \
+                 list for a program that reads lower than the one that made them ({:.2} of them taught that one to trim less); since \
+                 the start {} programs asked to be traced (beside the frames), {} traced in {:.1} s ({:.1} ms each), {} failed, {} \
+                 waiting; {} tables whose lowest read is known, {} read at an offset the code computes",
                 per(c[TRIMMED_TABLES]),
                 per(c[TRIMMED]),
+                per(c[MADE_AGAIN]),
+                per(c[TAUGHT]),
                 f[0],
                 f[1],
                 f[3] as f64 / 1e6,
@@ -8372,8 +8391,9 @@ mod title_slots_tests {
         u.fresh(737_855, Some(900_000), 16, true, 3, 0, Some(Kept::StandIn));
         assert_eq!([kept(Kept::Untraced), kept(Kept::Computed), kept(Kept::StandIn), kept(Kept::Failed)], [5, 7, 3, 0]);
         assert_eq!(c(TRIMMED_TABLES), 2);
-        // Six reasons, all inside the counts.
-        assert_eq!(KEPT + Kept::Other as usize, COUNT - 1);
+        // Seven reasons, between the trims and the tables made again.
+        assert_eq!(KEPT + Kept::Other as usize, MADE_AGAIN - 1);
+        assert_eq!(kept(Kept::Shared), 0);
     }
 
     #[test]

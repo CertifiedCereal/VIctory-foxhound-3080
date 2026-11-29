@@ -50,6 +50,11 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    /// With [`table_from_first`]: the most this group's tables are trimmed,
+    /// learned when a table it made in a list was then bound by a program
+    /// that reads it from lower down (`State::tables`): a table made once
+    /// serves every program of the list that binds it, as without the trim.
+    trim_cap: std::sync::atomic::AtomicU32,
 }
 
 /// What is known of the lowest descriptor of a table the program's code
@@ -85,6 +90,9 @@ pub(crate) enum Kept {
     Computed,
     /// The code reads below the first named entry.
     Below,
+    /// The table is shared in lists with programs that read it from lower
+    /// down ([`TableGroup::trim_cap`]).
+    Shared,
     /// The run would begin below the dynamic slots, or hold nothing.
     Other,
 }
@@ -213,6 +221,34 @@ pub(crate) fn program_table_floors(native: &victory_shader::NativeProgram) -> Op
     Some(table_floors(&native.layout, &res.ok()?.scalar))
 }
 
+/// The descriptors a table of `n` made afresh leaves out before the first
+/// ([`table_from_first`]), and why it leaves out fewer than the
+/// `named_lead` its shader names none of (`None`: it leaves them all out, or
+/// there are none). `floor`: what the trace says of the lowest the code reads;
+/// `indexed`: the shader picks descriptors of it by a root constant; `cap`:
+/// the most its group may trim ([`TableGroup::trim_cap`]); `kept`: the title
+/// slots the host keeps, the least a run's first slot is (so the base the
+/// shader is told stays at or above 0).
+fn table_trim(floor: Floor, named_lead: u32, indexed: bool, cap: u32, n: u32, kept: u32) -> (u32, Option<Kept>) {
+    if named_lead == 0 {
+        return (0, None);
+    }
+    let (trim, why) = if indexed {
+        (0, Some(Kept::Computed))
+    } else {
+        match floor {
+            Floor::Untraced => (0, Some(Kept::Untraced)),
+            Floor::Failed => (0, Some(Kept::Failed)),
+            Floor::StandIn => (0, Some(Kept::StandIn)),
+            Floor::Computed => (0, Some(Kept::Computed)),
+            Floor::Known(floor) if floor < named_lead => (floor, Some(Kept::Below)),
+            Floor::Known(_) => (named_lead, None),
+        }
+    };
+    let (trim, why) = if trim > cap { (cap, Some(Kept::Shared)) } else { (trim, why) };
+    if trim < n && trim <= kept { (trim, why) } else { (0, Some(Kept::Other)) }
+}
+
 impl TablePlan {
     /// The [`Floor`] of group `group`.
     fn floor(&self, group: usize) -> Floor {
@@ -275,6 +311,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                trim_cap: std::sync::atomic::AtomicU32::new(u32::MAX),
             })
             .collect();
         let mut direct = Vec::new();
@@ -892,8 +929,8 @@ pub(crate) struct State {
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
-    /// (With the slots trimmed from its start, [`table_from_first`].)
-    fresh_tables: std::collections::HashMap<(u64, u32, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// (One for every program that binds it, trimmed or not: [`FreshTable::trim`].)
+    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -5317,40 +5354,53 @@ impl State {
                 .min()
                 .unwrap_or(0);
             // And why the slots before the first named entry are taken all
-            // the same where they are.
-            let (trim, kept) = if !table_from_first() || named_lead == 0 {
-                (0, None)
-            } else if !group.indexed.is_empty() {
-                (0, Some(Kept::Computed))
+            // the same where they are ([`table_trim`]).
+            let floor = plan.floor(g);
+            let (trim, kept) = if table_from_first() {
+                table_trim(floor, named_lead, !group.indexed.is_empty(), group.trim_cap.load(Ordering::Relaxed), n, host.count())
             } else {
-                match plan.floor(g) {
-                    Floor::Untraced => {
-                        // Traced beside the frames, once ([`trace_tables`]).
-                        plan.wanted.store(true, Ordering::Relaxed);
-                        (0, Some(Kept::Untraced))
-                    }
-                    Floor::Failed => (0, Some(Kept::Failed)),
-                    Floor::StandIn => (0, Some(Kept::StandIn)),
-                    Floor::Computed => (0, Some(Kept::Computed)),
-                    Floor::Known(floor) if floor < named_lead => (floor, Some(Kept::Below)),
-                    Floor::Known(_) => (named_lead, None),
-                }
+                (0, None)
             };
-            let (trim, kept) = if trim < n && trim <= host.count() { (trim, kept) } else { (0, Some(Kept::Other)) };
-            // The table and what its entries the shader may read hold (record
-            // words).
+            if kept == Some(Kept::Untraced) {
+                // Traced beside the frames, once ([`trace_tables`]).
+                plan.wanted.store(true, Ordering::Relaxed);
+            }
+            // The table and what its entries hold (record words): one made
+            // table for every program of the list that binds it, trimmed or
+            // not, as before the trim.
             let key = {
                 let mut h = RecordHash::default();
-                for k in trim..n {
+                for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (table, n, trim, h.0)
+                (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            // Made in this list for a program that trimmed more than this one
+            // may: the run does not hold all this one reads. It is made again
+            // (and serves the list from here on), and the group that made the
+            // first trims no more than this from now on, so the list makes it
+            // once again. (Not taught by a program only waiting for its trace.)
+            let lower = self.fresh_tables.get(&key).filter(|known| known.trim > trim).map(|known| known.maker);
+            if let Some((maker, maker_group)) = lower {
+                let teach = kept != Some(Kept::Untraced);
+                if teach {
+                    // SAFETY: a plan of a translated shader, which stays for
+                    // the run (`crate::pipeline`'s table of shaders lets none
+                    // go); it was made by this list's draws.
+                    let maker = unsafe { &*(maker as *const TablePlan) };
+                    if let Some(made_by) = maker.groups.get(maker_group) {
+                        made_by.trim_cap.fetch_min(trim, Ordering::Relaxed);
+                    }
+                }
+                host.title_made_again(teach);
+            }
+            if lower.is_none()
+                && let Some(known) = self.fresh_tables.get_mut(&key)
+            {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5411,7 +5461,10 @@ impl State {
             // The slot the shader is told the table begins at: descriptor k
             // of the table is at `start + k` for every k from `trim` on.
             let start = first - trim;
-            self.fresh_tables.insert(key, FreshTable { first: start, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(
+                key,
+                FreshTable { first: start, trim, maker: (std::ptr::from_ref(plan) as usize, g), epoch: 0, ready: Vec::new() },
+            );
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, taken));
             // The title's own slots of this table: what the draw reads of
@@ -6450,6 +6503,12 @@ struct FreshTable {
     /// The slot the shader is told the table begins at (its run's first,
     /// less the slots trimmed, [`table_from_first`]).
     first: u32,
+    /// The descriptors before this one are not in the run: it serves the
+    /// programs that read none of them.
+    trim: u32,
+    /// The plan (its address) and group that made it, taught to trim less
+    /// when a program that reads lower binds the same table.
+    maker: (usize, usize),
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
@@ -7151,6 +7210,33 @@ mod table_floor_tests {
         stand_in.stand_in();
         stand_in.set_floors(Some(&[(0, Some(96))]));
         assert_eq!(stand_in.floor(0), Floor::StandIn);
+    }
+
+    #[test]
+    fn trims_are_decided_by_what_is_known() {
+        use super::{Floor, Kept, table_trim};
+        const ANY: u32 = u32::MAX;
+        let t = |floor, lead, indexed, cap| table_trim(floor, lead, indexed, cap, 10, 737_855);
+        // Known: to the first named entry, or to the lowest read below it.
+        assert_eq!(t(Floor::Known(3), 3, false, ANY), (3, None));
+        assert_eq!(t(Floor::Known(ANY), 3, false, ANY), (3, None));
+        assert_eq!(t(Floor::Known(5), 3, false, ANY), (3, None));
+        assert_eq!(t(Floor::Known(1), 3, false, ANY), (1, Some(Kept::Below)));
+        // Whole, and why.
+        assert_eq!(t(Floor::Untraced, 3, false, ANY), (0, Some(Kept::Untraced)));
+        assert_eq!(t(Floor::Failed, 3, false, ANY), (0, Some(Kept::Failed)));
+        assert_eq!(t(Floor::StandIn, 3, false, ANY), (0, Some(Kept::StandIn)));
+        assert_eq!(t(Floor::Computed, 3, false, ANY), (0, Some(Kept::Computed)));
+        assert_eq!(t(Floor::Known(3), 3, true, ANY), (0, Some(Kept::Computed)));
+        // No more than its group learned it may, sharing its tables.
+        assert_eq!(t(Floor::Known(3), 3, false, 1), (1, Some(Kept::Shared)));
+        assert_eq!(t(Floor::Known(3), 3, false, 0), (0, Some(Kept::Shared)));
+        assert_eq!(t(Floor::Known(1), 3, false, 2), (1, Some(Kept::Below)));
+        // Nothing before the first named entry.
+        assert_eq!(t(Floor::Known(0), 0, false, ANY), (0, None));
+        // Never the whole table, nor a base below 0.
+        assert_eq!(table_trim(Floor::Known(10), 10, false, ANY, 10, 737_855), (0, Some(Kept::Other)));
+        assert_eq!(table_trim(Floor::Known(5), 5, false, ANY, 10, 4), (0, Some(Kept::Other)));
     }
 
     #[test]
