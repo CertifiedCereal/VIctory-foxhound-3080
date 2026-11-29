@@ -54,7 +54,7 @@ struct TableGroup {
     /// learned when a table it made in a list was then bound by a program
     /// that reads it from lower down (`State::tables`): a table made once
     /// serves every program of the list that binds it, as without the trim.
-    trim_cap: std::sync::atomic::AtomicU32,
+    trim_cap: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// What is known of the lowest descriptor of a table the program's code
@@ -123,8 +123,33 @@ pub(crate) enum Kept {
 /// 1.4, 90th percentile 10.5, the longest 247 ms; every table's lowest read
 /// known, 1,205 of 2,509 tables begin past their first slot.)
 pub(crate) fn table_from_first() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_FROM_FIRST").is_some_and(|v| v == "1"))
+    table_from_first_mode() != 0
+}
+
+/// `VICTORY_TABLE_FROM_FIRST=check` ([`table_from_first`] decides as with
+/// `=1`, but the run is made whole): the slots before the first descriptor
+/// the shader reads are made null and the shader is told the run's own
+/// first slot, so a floor that is wrong shows as a black or missing texture
+/// (a null view), not as another table's descriptor. Pictures the same as
+/// without the switch prove the floors on the title's own content.
+pub(crate) fn table_check() -> bool {
+    table_from_first_mode() == 2
+}
+
+/// 0: off; 1: `VICTORY_TABLE_FROM_FIRST=1`; 2: `=check`.
+fn table_from_first_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TABLE_FROM_FIRST").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("check") => {
+            tracing::info!(
+                "VICTORY_TABLE_FROM_FIRST=check: tables are made whole, the slots before the first descriptor each shader reads \
+                 are made null (a wrong floor shows as a black or missing texture)"
+            );
+            2
+        }
+        _ => 0,
+    })
 }
 
 /// With [`table_from_first`], since the start: programs asked to be traced,
@@ -147,15 +172,23 @@ pub(crate) fn trace_tables(shader: std::sync::Arc<crate::pipeline::Shader>) {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             for shader in asks {
                 let began = std::time::Instant::now();
-                let traced = shader
-                    .programs()
-                    .and_then(|all| {
-                        all.into_iter().find(|p| {
-                            use victory_shader::HwStage;
-                            matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs)
+                // A trace that panics is a failed one (its tables stay whole);
+                // the thread goes on with the next.
+                let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shader
+                        .programs()
+                        .and_then(|all| {
+                            all.into_iter().find(|p| {
+                                use victory_shader::HwStage;
+                                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs)
+                            })
                         })
-                    })
-                    .and_then(|p| program_table_floors(&p));
+                        .and_then(|p| program_table_floors(&p))
+                }))
+                .unwrap_or_else(|_| {
+                    tracing::warn!(hash = %shader.hash, "the trace of a program's table reads panicked: its tables are made whole");
+                    None
+                });
                 TABLE_FLOORS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 TABLE_FLOORS[if traced.is_some() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
                 if let Some(t) = shader.translated() {
@@ -311,7 +344,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
-                trim_cap: std::sync::atomic::AtomicU32::new(u32::MAX),
+                trim_cap: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             })
             .collect();
         let mut direct = Vec::new();
@@ -5270,14 +5303,19 @@ impl State {
         for group in &plan.groups {
             let slot = group.slot;
             let mut needs_snapshot = group.has_cbv;
-            if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+            // (A table with a constant buffer is made afresh anyway: looked up
+            // only for the census.)
+            let census = crate::descriptor::host::slot_census();
+            if (census || !needs_snapshot)
+                && let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
                 && let Some(heap) = self.heap_of(table)
                 && let Some(host) = heap.host()
             {
                 needs_snapshot = needs_snapshot || group.needs_snapshot(heap, host.count(), table);
                 // Where the title's tables lie, against the slots the host
                 // keeps (the title view slots line).
-                if !heap.samplers()
+                if census
+                    && !heap.samplers()
                     && let Some(first) = heap.index(table)
                 {
                     let last = first.saturating_add(group.max_dword / 8);
@@ -5384,17 +5422,11 @@ impl State {
             // (and serves the list from here on), and the group that made the
             // first trims no more than this from now on, so the list makes it
             // once again. (Not taught by a program only waiting for its trace.)
-            let lower = self.fresh_tables.get(&key).filter(|known| known.trim > trim).map(|known| known.maker);
-            if let Some((maker, maker_group)) = lower {
+            let lower = self.fresh_tables.get(&key).filter(|known| known.trim > trim).map(|known| known.maker.clone());
+            if let Some(maker) = lower.as_ref() {
                 let teach = kept != Some(Kept::Untraced);
-                if teach {
-                    // SAFETY: a plan of a translated shader, which stays for
-                    // the run (`crate::pipeline`'s table of shaders lets none
-                    // go); it was made by this list's draws.
-                    let maker = unsafe { &*(maker as *const TablePlan) };
-                    if let Some(made_by) = maker.groups.get(maker_group) {
-                        made_by.trim_cap.fetch_min(trim, Ordering::Relaxed);
-                    }
+                if teach && let Some(cap) = maker {
+                    cap.fetch_min(trim, Ordering::Relaxed);
                 }
                 host.title_made_again(teach);
             }
@@ -5451,7 +5483,10 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let taken = n - trim;
+            // With `=check` ([`table_check`]) the run is whole and its first
+            // `trim` slots are null.
+            let nulls = if table_check() { trim } else { 0 };
+            let taken = n - trim + nulls;
             let Some(first) = host.dynamic(taken).or_else(|| crate::host::wait_for_slots(|| host.dynamic(taken))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -5460,10 +5495,21 @@ impl State {
             };
             // The slot the shader is told the table begins at: descriptor k
             // of the table is at `start + k` for every k from `trim` on.
-            let start = first - trim;
+            let start = first + nulls - trim;
+            for k in 0..nulls {
+                host.make_null(start + k);
+            }
+            // (Whole or trimmed, it holds the table's descriptors from `trim`
+            // on: shared as such.)
             self.fresh_tables.insert(
                 key,
-                FreshTable { first: start, trim, maker: (std::ptr::from_ref(plan) as usize, g), epoch: 0, ready: Vec::new() },
+                FreshTable {
+                    first: start,
+                    trim,
+                    maker: (trim > 0).then(|| group.trim_cap.clone()),
+                    epoch: 0,
+                    ready: Vec::new(),
+                },
             );
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, taken));
@@ -5483,8 +5529,12 @@ impl State {
             // of those were not taken, and (of a table that reaches past the
             // slots the host keeps) which title slots it read.
             let base = heap.index(table);
-            host.title_fresh(base, n, group.has_cbv, named_lead, trim, kept);
-            if title_first.is_none()
+            host.title_fresh(base, n, group.has_cbv, named_lead, trim - nulls, kept);
+            if nulls > 0 {
+                host.title_checked(nulls);
+            }
+            if crate::descriptor::host::slot_census()
+                && title_first.is_none()
                 && let Some(base) = base
             {
                 let frame = crate::frame::current();
@@ -6506,9 +6556,10 @@ struct FreshTable {
     /// The descriptors before this one are not in the run: it serves the
     /// programs that read none of them.
     trim: u32,
-    /// The plan (its address) and group that made it, taught to trim less
-    /// when a program that reads lower binds the same table.
-    maker: (usize, usize),
+    /// The cap of the group that made it (`TableGroup::trim_cap`), taught to
+    /// trim less when a program that reads lower binds the same table; none
+    /// for a run not trimmed.
+    maker: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
