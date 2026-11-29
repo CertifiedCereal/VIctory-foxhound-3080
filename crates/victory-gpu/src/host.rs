@@ -3953,6 +3953,31 @@ fn dynamic_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_WAIT").is_some_and(|v| v == "1"))
 }
 
+/// Whether the thread that lands flights gives their lists' dynamic
+/// descriptor slots back as it takes them (`VICTORY_RELEASE_AT_LANDING=1`;
+/// off by default: after the fetch of card copies, the merges and each
+/// flight's read-backs, as before; never with `VICTORY_ASYNC_QUEUE`).
+///
+/// It takes only flights the card has run (`landable`: the host fence they
+/// signal has passed), and a list's slots are named by its own commands
+/// alone (a list cut at waits keeps them in its last part, which runs last),
+/// so nothing on the card reads them any more. Nothing of the landing reads
+/// them either: it fetches and merges title memory, reads back queries and
+/// tells the title. A list's tables given back twice are given back once
+/// (`State::tables_done`). A second queue is not covered by that fence
+/// alone, so with one the slots go back where they did.
+fn release_at_landing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RELEASE_AT_LANDING").is_some_and(|v| v == "1") && !two_queues::on()
+    })
+}
+
+/// Since the last frame-rate line, with [`release_at_landing`]: dynamic slots
+/// given back at the start of their flight's landing, those slots times the
+/// microseconds sooner that was, and the flights.
+static EARLY_RELEASE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Since the last frame-rate line: draws that found no free dynamic
 /// descriptor slot; the microseconds they waited; those that had their slots
 /// after a landing ([`dynamic_wait`]); those that settled everything in the
@@ -4005,13 +4030,25 @@ pub(crate) fn wait_for_slots(mut take: impl FnMut() -> Option<u32>) -> Option<u3
 fn dynamic_wait_line(frames: f64) {
     let w: Vec<f64> = DYNAMIC_WAITS.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let low = crate::descriptor::host::DYNAMIC_LOW[0].swap(u32::MAX, Ordering::Relaxed);
+    let [early, sooner, flights] = [0, 1, 2].map(|i| EARLY_RELEASE[i].swap(0, Ordering::Relaxed));
     if low == u32::MAX && w[0] <= 0.0 {
         return;
     }
+    let early = if release_at_landing() {
+        format!(
+            "; given back at the start of their landing (VICTORY_RELEASE_AT_LANDING=1): {:.0} slots per frame of {:.1} flights, \
+             {:.2} ms sooner on average",
+            early as f64 / frames,
+            flights as f64 / frames,
+            sooner as f64 / early.max(1) as f64 / 1000.0,
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
         "dynamic descriptor slots: the fewest free since the last line {} of {}; per frame {:.2} draws found none and waited \
          {:.1} ms, {:.2} had their slots after a landing, {:.2} settled everything in the air under the submission lock, \
-         {:.2} went without (VICTORY_DYNAMIC_WAIT=1 waits for the next landing without that lock: now {})",
+         {:.2} went without (VICTORY_DYNAMIC_WAIT=1 waits for the next landing without that lock: now {}){early}",
         if low == u32::MAX { 0 } else { low },
         crate::descriptor::host::DYNAMIC_LOW[1].load(Ordering::Relaxed),
         w[0],
@@ -5677,8 +5714,21 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        // The card has run these flights (`landable`): what their lists' tables
+        // were made in goes back now, not after the fetch, the merges and the
+        // read-backs below ([`release_at_landing`]).
+        let mut early: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+        if release_at_landing() {
+            for item in &mut items {
+                if let Late::Run(flight) = item {
+                    let slots: u64 = flight.lists.iter_mut().map(|d| d.release_tables()).sum();
+                    EARLY_RELEASE[0].fetch_add(slots, Ordering::Relaxed);
+                    early.push_back(slots);
+                }
+            }
+        }
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -5756,6 +5806,12 @@ impl Host {
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
+                    }
+                    // Given back at the start instead: how much sooner.
+                    if let Some(slots) = early.pop_front() {
+                        let us = landing.elapsed().as_micros() as u64;
+                        EARLY_RELEASE[1].fetch_add(slots.saturating_mul(us), Ordering::Relaxed);
+                        EARLY_RELEASE[2].fetch_add(1, Ordering::Relaxed);
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -10463,6 +10519,7 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            crate::descriptor::title_slots_line();
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] =

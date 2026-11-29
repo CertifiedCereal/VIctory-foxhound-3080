@@ -151,6 +151,7 @@ impl Heap {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
+                    h.title_write(i, self.start + u64::from(i) * step);
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
@@ -210,8 +211,24 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
+                host.title_write(index, handle);
                 host.mirror(index, handle, false);
             }
+        }
+    }
+}
+
+/// The title view slots lines of every view heap that has them
+/// (`host::HostHeap::title_slots_line`), every 5 seconds.
+#[cfg(windows)]
+pub(crate) fn title_slots_line() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the
+        // lock held here).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.title_slots_line();
         }
     }
 }
@@ -488,9 +505,13 @@ pub(crate) fn sync_heaps() {
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        // Records past the title slots the host keeps are looked at too, for
+        // what the title does with them (`host::HostHeap::title_records_past`).
+        let past = !samplers && host.title_past();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
+            let mut past_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
@@ -513,6 +534,14 @@ pub(crate) fn sync_heaps() {
                     out.bytes += (to - from) as u64;
                     out.looked += count;
                     out.short += u64::from(!whole);
+                    // Those past the slots kept: not read in place above.
+                    let past_from = lead + (count * step) as usize;
+                    if past && first + count >= u64::from(mirrored_count) && past_from + step as usize <= to {
+                        past_bytes.resize(to - past_from, 0);
+                        if crate::host::read_into(past_from as *const u8, &mut past_bytes) {
+                            host.title_records_past((first + count) as u32, &past_bytes, step as usize, frame);
+                        }
+                    }
                     // What was read of the changed records is in the records
                     // last seen now.
                     // SAFETY: this part's records alone, which nothing else
@@ -540,6 +569,13 @@ pub(crate) fn sync_heaps() {
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    // Those past the slots kept, read with the page.
+                    if past
+                        && first + count >= u64::from(mirrored_count)
+                        && let Some(rest) = records.get((count * step) as usize..)
+                    {
+                        host.title_records_past((first + count) as u32, rest, step as usize, frame);
+                    }
                     records
                 };
                 for &index in &changed {
@@ -551,6 +587,8 @@ pub(crate) fn sync_heaps() {
                             .map_or(0, u32::from_le_bytes)
                     };
                     if !samplers && word(0) == VIEW_TAG {
+                        // (For what the title does with its high slots.)
+                        host.title_view_written(index, frame);
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
