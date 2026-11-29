@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(windows)]
+mod alias_rt;
 mod ambient;
 // (In release builds too: saved frames with VICTORY_CAPTURE for picture checks; the rest of it stays diag-only.)
 #[cfg(windows)]

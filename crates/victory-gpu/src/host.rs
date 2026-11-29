@@ -1457,6 +1457,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (`VICTORY_ALIAS_TARGETS`) Which title pages the list's targets on
+    /// shared pages touch, for the aliasing barriers (`crate::alias_rt`).
+    alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
     /// (Scarlet port, `VICTORY_PLANE_NOW`) Depth planes used since the last
     /// draw or dispatch before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): counted, and with `VICTORY_PLANE_NOW=1` the
@@ -4953,6 +4956,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                alias_tracker: Mutex::default(),
                 plane_late: Mutex::default(),
                 prelude,
                 pipelines,
@@ -7313,6 +7317,9 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if crate::alias_rt::on() {
+            self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7430,8 +7437,10 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        // (`VICTORY_ALIAS_TARGETS` only: a target on the title's pages.)
+        let aliased = copy.aliased.is_some().then(|| copy.clone());
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
@@ -7444,7 +7453,27 @@ impl HostList {
                 }
                 (before != wanted).then_some((texture, before))
             }
+        };
+        drop(states);
+        // A write to title pages another target touched earlier in this list:
+        // an aliasing barrier right here, before the caller's transition and
+        // the write (`crate::alias_rt::ListAliasTracker`). An execution held
+        // back to be joined (`crate::indirect::merge`) is recorded first.
+        if let Some(copy) = aliased
+            && let Some(alias) = &copy.aliased
+            && self
+                .alias_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_touch(copy.serial, &copy, &alias.footprint, wanted)
+        {
+            self.flush_indirect();
+            self.changed_something();
+            crate::alias_rt::barrier_in_list();
+            // SAFETY: an open list and a live texture (the list's states hold it).
+            unsafe { self.list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(texture)]) };
         }
+        out
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -7466,6 +7495,19 @@ impl HostList {
             }
         };
         drop(states);
+        // (`VICTORY_ALIAS_TARGETS=all` only: a depth texture with a twin on
+        // the title's pages, written by a copy from its twin.)
+        if let Some(alias) = &copy.aliased
+            && self
+                .alias_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_touch(copy.serial, copy, &alias.footprint, wanted)
+        {
+            crate::alias_rt::barrier_in_list();
+            // SAFETY: an open list and a live texture (the list's states hold it).
+            unsafe { self.list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(&copy.texture)]) };
+        }
         if let Some(before) = before {
             let barrier = transition(
                 &copy.texture,
@@ -7797,13 +7839,26 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        // (`VICTORY_ALIAS_TARGETS` only) Targets on the title's pages whose
+        // first touch in this list is a write over pages another target wrote
+        // last, in a list submitted before: their aliasing barriers first
+        // (`crate::alias_rt::resolve_prelude`, which also notes this list's
+        // writes). Held here while the prelude is recorded.
+        let aliased = if crate::alias_rt::on() {
+            crate::alias_rt::resolve_prelude(&self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Vec::new()
+        };
+        for copy in &aliased {
+            aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && aliasing.is_empty() {
             return None;
         }
         // A prelude of the shared pool ([`prelude_pool`]), or the list's own.
@@ -10509,6 +10564,8 @@ impl Meter {
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         crate::draw::list_alias_line(frames);
+        // (`VICTORY_ALIAS_TARGETS` only, every 10 s.)
+        crate::alias_rt::line();
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
