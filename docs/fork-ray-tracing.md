@@ -95,6 +95,7 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `VICTORY_BVH_SIZE_ANSWER=1` | the builder's compacted sizes are answered at its call with the most it told the title for that shape, and its late store is kept off those slots (`crate::dxr`, trustno1 #718; off by default) |
+| `VICTORY_BVH_SIZE_COPY=1` | the title's copies of at most 64 bytes out of the builder's size slots are done when their list has run, from title memory, instead of at submission (`host/place.rs` `late_size_copy`, trustno1 #1161; off by default) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |

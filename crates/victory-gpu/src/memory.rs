@@ -1371,6 +1371,21 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+/// The 4 KiB pages the builder's programs of a size store in
+/// (`VICTORY_BVH_SIZE_COPY=1`, `crate::host::place::late_size_copy`).
+static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn size_page(at: u64) {
+    SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(at / 4096);
+}
+
+/// Whether `[at, at + len)` lies in pages the builder's programs of a size
+/// store in.
+pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
+    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -1512,6 +1527,11 @@ pub(crate) fn ready(
                 m.trace.ticket(frame, structure, written[0], seq);
             }
             let _ = seq;
+        }
+        // Where it stores: a copy out of there goes behind the list
+        // (`VICTORY_BVH_SIZE_COPY=1` only).
+        if crate::host::place::by_address_sources() {
+            size_page(written[0]);
         }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
@@ -1964,6 +1984,20 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_pages_are_recorded_and_found_by_the_page() {
+        // (Addresses of their own: the pages are kept for the process.)
+        assert!(!in_size_pages(0x7777_1000, 8));
+        size_page(0x7777_1234);
+        assert!(in_size_pages(0x7777_1230, 8));
+        assert!(in_size_pages(0x7777_1000, 4096));
+        assert!(!in_size_pages(0x7777_1ffc, 8));
+        assert!(!in_size_pages(0x7777_1230, 0));
+        size_page(0x7777_2000);
+        assert!(in_size_pages(0x7777_1ffc, 8));
+        assert!(!in_size_pages(0x7777_2ffc, 8));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
