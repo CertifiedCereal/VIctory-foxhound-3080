@@ -622,6 +622,40 @@ impl Memory {
         self.stats.gone += 1;
     }
 
+    /// The packed structure at `address` gave way to another one of `len`
+    /// bytes at the same address ([`Memory::land`], `VICTORY_BVH_KEEP_PAGES=1`):
+    /// as [`Memory::gone`], but its pages under the new one stay where they
+    /// are, and the new structure takes them as they are.
+    ///
+    /// Given back and placed again, they would go to other places in the
+    /// arenas (the free list hands them out last-in first), while the
+    /// submission that lands the new structure has asked the write watch
+    /// already: the card's directory would still name the old places when
+    /// the builder unpacks the new structure there, and its packed bytes
+    /// would go up to the new places, where nothing unpacks them again. Rays
+    /// then walk packed bytes as nodes until their iteration limit: frames
+    /// of seconds, for as long as such a structure stays in the scene (seen
+    /// when streaming in fast, where new structures often reuse the
+    /// addresses of ones streamed out; trustno1 #1878).
+    ///
+    /// Pages of the old one past the new one's end go as with `gone` (theirs
+    /// kept those too, held by nothing for the rest of the run).
+    fn replaced(&mut self, address: u64, len: u64) {
+        let Some(packed) = self.packed.remove(&address) else { return };
+        let keep = (address + len.max(1) - 1) / PAGE;
+        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+            let Some(held) = self.pages.get_mut(&page) else { continue };
+            held.owners = held.owners.saturating_sub(1);
+            if page > keep && held.owners == 0 && held.theirs {
+                self.free.push((held.copy, held.at));
+                self.pages.remove(&page);
+                // SAFETY: an entry of the directory, under the mutex.
+                unsafe { self.entry(page).write_volatile(0) };
+            }
+        }
+        self.stats.gone += 1;
+    }
+
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
         let mut header = [0u8; 8];
@@ -790,7 +824,11 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                if keep_pages() {
+                    self.replaced(address, len);
+                } else {
+                    self.gone(address);
+                }
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -1369,6 +1407,14 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
     threads == Some([1, 1, 1])
         && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+}
+
+/// Whether a packed structure that replaces another at the same address keeps
+/// the old one's pages ([`Memory::replaced`]; `VICTORY_BVH_KEEP_PAGES=1`, off
+/// by default: they are given back and placed again, as before).
+fn keep_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_KEEP_PAGES").is_some_and(|v| v == "1"))
 }
 
 /// The 4 KiB pages the builder's programs of a size store in
