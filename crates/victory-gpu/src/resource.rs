@@ -2099,6 +2099,24 @@ fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
+/// Whether the card can give `len` more bytes to a copy of title memory (a
+/// ray-tracing arena or a window's card side) now, with `used` of the budget
+/// in use: the use with it must stay at or under the line the texture queue
+/// keeps ([`room_line`]). That leaves the room the queue, the render targets
+/// and DLSS's scratch need; a flat 97 % left 3 % (about 200 MB of an 8 GB
+/// card's budget), and an RTX 3070 went over its budget after two minutes
+/// with ray tracing (trustno1 #971). Used only with
+/// `VICTORY_ARENA_BUDGET=1` (`crate::shadow::arena_budget`).
+#[cfg(windows)]
+pub(crate) fn card_copy_fits(budget: u64, used: u64, len: u64) -> bool {
+    under_line(room_line(budget), used, len)
+}
+
+#[cfg(any(windows, test))]
+fn under_line(line: u64, used: u64, len: u64) -> bool {
+    used.saturating_add(len) <= line
+}
+
 /// For the card accounting line ([`card_accounting`]): the title texture
 /// made for a view of memory at `address` with the resource description
 /// `desc`, if there is one ([`texture_at`] makes it; this does not).
@@ -5115,6 +5133,29 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// A copy of title memory fits while the use with it stays at the texture
+    /// queue's line (`VICTORY_ARENA_BUDGET=1`).
+    #[test]
+    fn copies_stop_at_the_texture_line() {
+        const MIB: u64 = 1 << 20;
+        // 8 GB card (6,934 MB budget): the line is 90 %, 6,240 MB, not 97 % (6,726 MB).
+        let budget = 6_934 * MIB;
+        let line = line_for(budget);
+        assert_eq!(line, budget / 100 * 90);
+        assert!(under_line(line, 5_000 * MIB, 256 * MIB));
+        assert!(under_line(line, line - 64 * MIB, 64 * MIB));
+        assert!(!under_line(line, line - 64 * MIB, 64 * MIB + 1));
+        // Where the old gate (97 %) still said yes.
+        assert!(!under_line(line, 6_500 * MIB, 64 * MIB));
+        // The 3080 (budget 9,018 to 9,283 MB): the line is the budget less
+        // 768 MiB, 8,250 MB at 9,018.
+        let line = line_for(9_018 * MIB);
+        assert_eq!(line, 8_250 * MIB);
+        assert!(under_line(line, 8_186 * MIB, 64 * MIB));
+        assert!(!under_line(line, 8_187 * MIB, 64 * MIB));
+        assert!(!under_line(0, 0, 1));
     }
 
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under

@@ -300,6 +300,9 @@ impl Memory {
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        // Ours alone to write ([`fill`]): with `VICTORY_MEMORY_OWNED=1` its
+        // writes are told, not asked for.
+        crate::watch::own(entries, bytes as usize);
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         // Twice the notes a shader knows of: the programs that walk leave
         // theirs in the first half, the builder in the second ([`ready`]).
@@ -511,9 +514,17 @@ impl Memory {
     /// made by ([`crate::shadow::by_address`]: under 97 hundredths of the
     /// budget; past it the arena lies in the PC's memory and every step of
     /// every ray crosses the bus). Asked once a frame.
+    /// With `VICTORY_ARENA_BUDGET=1` that rule is the texture queue's line
+    /// ([`crate::resource::card_copy_fits`]).
     fn card_room(&mut self) -> bool {
         *self.room.get_or_insert_with(|| {
-            host().and_then(|h| h.video_memory()).is_none_or(|[budget, used, ..]| used + ARENA < budget / 100 * 97)
+            host().and_then(|h| h.video_memory()).is_none_or(|[budget, used, ..]| {
+                if crate::shadow::arena_budget() {
+                    crate::resource::card_copy_fits(budget, used, ARENA)
+                } else {
+                    used + ARENA < budget / 100 * 97
+                }
+            })
         })
     }
 
@@ -558,6 +569,7 @@ impl Memory {
         self.free.push((held.copy, held.at));
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
+        crate::watch::owner_told(self.entry(page) as usize, 8);
     }
 
     /// The age in frames of the oldest page held from a fault.
@@ -584,7 +596,12 @@ impl Memory {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
+        // Written here alone ([`Memory::bring`], [`Memory::take`]), and with
+        // `VICTORY_MEMORY_OWNED=1` every write told: the kernel is not asked
+        // about 64 MiB for each list that brings the arenas up to date.
+        crate::watch::own(at, ARENA as usize);
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+            crate::watch::disown(at);
             return false;
         };
         self.arenas.push((n, at));
@@ -617,6 +634,42 @@ impl Memory {
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                crate::watch::owner_told(self.entry(page) as usize, 8);
+            }
+        }
+        self.stats.gone += 1;
+    }
+
+    /// The packed structure at `address` gave way to another one of `len`
+    /// bytes at the same address ([`Memory::land`], `VICTORY_BVH_KEEP_PAGES=1`):
+    /// as [`Memory::gone`], but its pages under the new one stay where they
+    /// are, and the new structure takes them as they are.
+    ///
+    /// Given back and placed again, they would go to other places in the
+    /// arenas (the free list hands them out last-in first), while the
+    /// submission that lands the new structure has asked the write watch
+    /// already: the card's directory would still name the old places when
+    /// the builder unpacks the new structure there, and its packed bytes
+    /// would go up to the new places, where nothing unpacks them again. Rays
+    /// then walk packed bytes as nodes until their iteration limit: frames
+    /// of seconds, for as long as such a structure stays in the scene (seen
+    /// when streaming in fast, where new structures often reuse the
+    /// addresses of ones streamed out; trustno1 #1878).
+    ///
+    /// Pages of the old one past the new one's end go as with `gone` (theirs
+    /// kept those too, held by nothing for the rest of the run).
+    fn replaced(&mut self, address: u64, len: u64) {
+        let Some(packed) = self.packed.remove(&address) else { return };
+        let keep = (address + len.max(1) - 1) / PAGE;
+        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+            let Some(held) = self.pages.get_mut(&page) else { continue };
+            held.owners = held.owners.saturating_sub(1);
+            if page > keep && held.owners == 0 && held.theirs {
+                self.free.push((held.copy, held.at));
+                self.pages.remove(&page);
+                // SAFETY: an entry of the directory, under the mutex.
+                unsafe { self.entry(page).write_volatile(0) };
+                crate::watch::owner_told(self.entry(page) as usize, 8);
             }
         }
         self.stats.gone += 1;
@@ -737,13 +790,22 @@ impl Memory {
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
+            // The pieces that took something: from the first to past the last.
+            let mut wrote = (usize::MAX, 0);
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let changed = merge(&title, ours, never);
+                if changed != 0 {
+                    wrote = (wrote.0.min(piece), piece + PIECE);
+                }
+                self.stats.changed += changed as u64 * 4;
+            }
+            if wrote.0 < wrote.1 {
+                crate::watch::owner_told(held.at + wrote.0, wrote.1 - wrote.0);
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -790,7 +852,11 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                if keep_pages() {
+                    self.replaced(address, len);
+                } else {
+                    self.gone(address);
+                }
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -834,7 +900,7 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
+        crate::watch::owner_wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -855,7 +921,7 @@ impl Memory {
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                crate::watch::owner_wrote(held.at + at, n);
             }
             at += n;
         }
@@ -1103,6 +1169,15 @@ impl Memory {
             wanted[1],
             wanted[0]
         );
+        if crate::shadow::arena_budget() {
+            let (on_card, spilled, most) = crate::shadow::arena_bytes();
+            tracing::info!(
+                on_card_mb = on_card >> 20,
+                most_mb = most >> 20,
+                shared_mb = spilled >> 20,
+                "title memory by address: the arenas' copies on the card, of at most so much, and in the PC's memory (VICTORY_ARENA_BUDGET=1)"
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -1371,6 +1446,29 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+/// Whether a packed structure that replaces another at the same address keeps
+/// the old one's pages ([`Memory::replaced`]; `VICTORY_BVH_KEEP_PAGES=1`, off
+/// by default: they are given back and placed again, as before).
+fn keep_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_KEEP_PAGES").is_some_and(|v| v == "1"))
+}
+
+/// The 4 KiB pages the builder's programs of a size store in
+/// (`VICTORY_BVH_SIZE_COPY=1`, `crate::host::place::late_size_copy`).
+static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn size_page(at: u64) {
+    SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(at / 4096);
+}
+
+/// Whether `[at, at + len)` lies in pages the builder's programs of a size
+/// store in.
+pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
+    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -1429,6 +1527,7 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
         entry.add(1).write_volatile(offset as u32);
         entry.write_volatile(n as u32 + 1);
     }
+    crate::watch::owner_told(entry as usize, 8);
 }
 
 /// The bytes of a packed structure whose first two dwords these are: the
@@ -1512,6 +1611,11 @@ pub(crate) fn ready(
                 m.trace.ticket(frame, structure, written[0], seq);
             }
             let _ = seq;
+        }
+        // Where it stores: a copy out of there goes behind the list
+        // (`VICTORY_BVH_SIZE_COPY=1` only).
+        if crate::host::place::by_address_sources() {
+            size_page(written[0]);
         }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
@@ -1964,6 +2068,20 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_pages_are_recorded_and_found_by_the_page() {
+        // (Addresses of their own: the pages are kept for the process.)
+        assert!(!in_size_pages(0x7777_1000, 8));
+        size_page(0x7777_1234);
+        assert!(in_size_pages(0x7777_1230, 8));
+        assert!(in_size_pages(0x7777_1000, 4096));
+        assert!(!in_size_pages(0x7777_1ffc, 8));
+        assert!(!in_size_pages(0x7777_1230, 0));
+        size_page(0x7777_2000);
+        assert!(in_size_pages(0x7777_1ffc, 8));
+        assert!(!in_size_pages(0x7777_2ffc, 8));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

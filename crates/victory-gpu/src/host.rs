@@ -4539,7 +4539,7 @@ pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
 mod panel;
-mod place;
+pub(crate) mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]

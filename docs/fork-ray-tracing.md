@@ -94,10 +94,15 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_BUILDER=1` | the builder's stages run |
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
+| `VICTORY_BVH_SIZE_ANSWER=1` | the builder's compacted sizes are answered at its call with the most it told the title for that shape, and its late store is kept off those slots (`crate::dxr`, trustno1 #718; off by default) |
+| `VICTORY_BVH_KEEP_PAGES=1` | a packed structure that replaces another at the same address keeps its arena pages, so the card's directory names where the new one is unpacked (`Memory::replaced`, trustno1 #1878; off by default) |
+| `VICTORY_BVH_SIZE_COPY=1` | the title's copies of at most 64 bytes out of the builder's size slots are done when their list has run, from title memory, instead of at submission (`host/place.rs` `late_size_copy`, trustno1 #1161; off by default) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
+| `VICTORY_ARENA_BUDGET=1` | the arenas (and every other copy by address) count against that most alone, counted down when they go, and go to the card only under the texture queue's line; off, they take the windows' card room (`crate::shadow::arena_budget`, trustno1 #971; off by default) |
+| `VICTORY_MEMORY_OWNED=1` | the arenas and the directory are taken out of the kernel's write-watch askings: `memory.rs` tells the journal each of its writes (`watch::own`, `owner_wrote`, `owner_told`; trustno1 #1062; off by default) |
 | `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
 
