@@ -2464,6 +2464,25 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// The most bytes of scratch chunks kept while no list holds them, when set
+/// (`VICTORY_SCRATCH_KEPT_MB`; unset: [`SPARE_KEPT`], or [`SPARE_MOST`] on a PC
+/// of 32 GB or less).
+///
+/// Why: on a PC of 32 GB the 128 MB kept are less than what some 240 lists a
+/// frame with two to three frames in the air hold, so chunks given back past
+/// it were freed and made again within the frame: in a moving run 36,708
+/// chunks made, 14.2 s waiting for them to be resident on the threads that
+/// translate lists (`VICTORY_RESIDENT_SITES`, run fp-sb1-move, 2026-11-29).
+/// Under memory pressure the kept ones still go ([`trim_spare_chunks`]).
+fn scratch_kept() -> Option<u64> {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    MB.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_KEPT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20)
+    })
+    .as_ref()
+    .copied()
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2496,11 +2515,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                let limit = scratch_kept().unwrap_or(if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
-                };
+                });
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -4429,11 +4448,13 @@ fn late_line(frames: f64) {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
-                 taking them out of the CPU sides",
+                 taking them out of the CPU sides; since the start {} blocks made, {} slices cut from them (VICTORY_SEND_BLOCKS)",
                 t[0] / (1 << 20) as f64,
                 t[1],
                 t[2],
                 t[3] / 1000.0,
+                send::BLOCK_STATS[0].load(Ordering::Relaxed),
+                send::BLOCK_STATS[1].load(Ordering::Relaxed),
             );
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
