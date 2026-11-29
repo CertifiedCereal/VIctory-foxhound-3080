@@ -633,15 +633,28 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// How long a save in a burst of new pipelines waits after the last one
+/// (`VICTORY_LIBRARY_SAVE_BUSY_S`, 180; 20 as before; 600 while host memory
+/// is pressured). Every save serialises the whole library (over a gigabyte
+/// once warm) and holds off every store while it does. Ported from
+/// trustno1-coder/VIctory-NVIDIA #81 (stutters on a 32 GB PC).
+fn save_every() -> std::time::Duration {
+    static BUSY: OnceLock<u64> = OnceLock::new();
+    let busy = *BUSY.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180)
+    });
+    let secs = if crate::residency::pressured() { busy.max(600) } else { busy };
+    std::time::Duration::from_secs(secs)
+}
+
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and [`save_every`] has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if !now && last.is_some_and(|t| t.elapsed() < save_every()) {
             return;
         }
         *last = Some(std::time::Instant::now());
