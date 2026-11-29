@@ -41,9 +41,102 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    /// The lowest descriptor of the table the program's code reads, by every
+    /// access its translation makes through the table ([`table_floors`]),
+    /// `u32::MAX` if it reads none; `None` if not known (not looked for, or
+    /// a read whose offset the code computes): the table is made afresh from
+    /// its start, as before ([`table_from_first`]).
+    floor: Option<u32>,
+}
+
+/// Whether tables made afresh begin at the first descriptor the shader reads
+/// (`VICTORY_TABLE_FROM_FIRST=1`; off by default: from the table's start, as
+/// before). The shader is told a base that many slots before the run made,
+/// so every descriptor it reads is where it was.
+///
+/// How a translated shader reads a table (`victory_shader::emit::lower`,
+/// `heap_index`): heap slot = (the table's user-data value + the load's
+/// immediate offset + its SGPR offset, as one 32-bit sum) >> 5, the value
+/// being the byte offset the host binds (`State::user_value`, or the fresh
+/// run's). The resource tracer folds every constant of that sum into the
+/// access's offset and anything computed into its `dynamic` term
+/// (`victory_shader::resource::track`). A table is trimmed only when every
+/// access of the program through it, descriptors and plain data alike, has
+/// no computed term and an offset from 0 up: then the slots it reads are
+/// exactly the offsets the tracer found, and those below the lowest are
+/// never read. Any computed offset (a descriptor array indexed in the code,
+/// an index from a root constant, a lane's own) keeps the whole table.
+pub(crate) fn table_from_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_FROM_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// With [`table_from_first`], since the start: programs whose table reads
+/// were traced, programs whose tracing failed (their tables are made whole),
+/// tables whose lowest read is known, tables a computed offset reads (made
+/// whole).
+pub(crate) static TABLE_FLOORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Of the program accesses `scalar` (as `victory_shader::resource::track`
+/// gives them) through the root parameters `layout`: per table (its root
+/// slot), the lowest byte offset any of them reads from the table's start
+/// (`u32::MAX`: none reads it), or `None` if one has a computed term, an
+/// offset below 0, or the table's parameter is a range of its own.
+pub(crate) fn table_floors(
+    layout: &[victory_shader::RootParam],
+    scalar: &[(victory_shader::resource::Site, victory_shader::resource::Address)],
+) -> Vec<(u8, Option<u32>)> {
+    let mut floors: Vec<(u8, Option<u32>)> = Vec::new();
+    for p in layout.iter().filter(|p| p.root == RootType::Table) {
+        let known = p.table_offset_dwords == 0;
+        match floors.iter_mut().find(|f| f.0 == p.slot) {
+            Some(f) if !known => f.1 = None,
+            Some(_) => {}
+            None => floors.push((p.slot, known.then_some(u32::MAX))),
+        }
+    }
+    for (_, a) in scalar {
+        let Some(p) = layout.get(a.param).filter(|p| p.root == RootType::Table) else {
+            continue;
+        };
+        let Some(f) = floors.iter_mut().find(|f| f.0 == p.slot) else {
+            continue;
+        };
+        f.1 = match f.1 {
+            Some(low) if a.dynamic.is_none() && (a.offset as i32) >= 0 => Some(low.min(a.offset)),
+            _ => None,
+        };
+    }
+    floors
+}
+
+/// [`table_floors`] of the program `native`, traced as the translator traces
+/// it; `None` where that fails. (As `crate::picked` does: without the
+/// structure first, which is what takes time and only per-lane descriptors
+/// need; every access is traced either way.)
+pub(crate) fn program_table_floors(native: &victory_shader::NativeProgram) -> Option<Vec<(u8, Option<u32>)>> {
+    let p = victory_shader::spill::build(native).ok()?;
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, None).or_else(|_| {
+        let st = victory_shader::structure::structure(&p);
+        victory_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
+    });
+    Some(table_floors(&native.layout, &res.ok()?.scalar))
 }
 
 impl TablePlan {
+    /// Sets each table's [`TableGroup::floor`] from `floors` (a byte offset by
+    /// root slot, [`table_floors`]); a table not there stays unknown.
+    pub(crate) fn set_floors(&mut self, floors: &[(u8, Option<u32>)]) {
+        for group in &mut self.groups {
+            group.floor = floors
+                .iter()
+                .find(|f| f.0 == group.slot)
+                .and_then(|f| f.1)
+                .map(|bytes| if bytes == u32::MAX { u32::MAX } else { bytes / 32 });
+            TABLE_FLOORS[if group.floor.is_some() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
         let mut slots: Vec<_> = used
             .iter()
@@ -62,6 +155,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                floor: None,
             })
             .collect();
         let mut direct = Vec::new();
@@ -679,7 +773,8 @@ pub(crate) struct State {
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// (With the slots trimmed from its start, [`table_from_first`].)
+    fresh_tables: std::collections::HashMap<(u64, u32, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -719,6 +814,11 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
+    /// The dynamic slots the list holds now.
+    pub(crate) fn dynamic_slots(&self) -> u64 {
+        self.dynamic.iter().map(|&(_, _, _, n)| u64::from(n)).sum()
+    }
+
     pub(crate) fn tables_done(&mut self) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
@@ -5078,15 +5178,37 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The first descriptor the shader names or picks by a root
+            // constant; and with `VICTORY_TABLE_FROM_FIRST=1` the first the
+            // run made afresh holds (`table_from_first`): the code reads none
+            // below `trim`, by every access its translation makes through the
+            // table. The shader is told a base `trim` slots before the run.
+            // (The run's first slot is at least the title slots kept, so the
+            // base stays at or above 0.)
+            let named_lead = group
+                .by_descriptor
+                .first()
+                .map(|&(k, _)| k)
+                .into_iter()
+                .chain(selected.first().copied())
+                .min()
+                .unwrap_or(0);
+            let trim = if table_from_first() && group.indexed.is_empty() {
+                group.floor.map_or(0, |floor| floor.min(named_lead))
+            } else {
+                0
+            };
+            let trim = if trim < n && trim <= host.count() { trim } else { 0 };
+            // The table and what its entries the shader may read hold (record
+            // words).
             let key = {
                 let mut h = RecordHash::default();
-                for k in 0..n {
+                for k in trim..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (table, n, h.0)
+                (table, n, trim, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -5141,15 +5263,19 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
+            let taken = n - trim;
+            let Some(first) = host.dynamic(taken).or_else(|| crate::host::wait_for_slots(|| host.dynamic(taken))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            // The slot the shader is told the table begins at: descriptor k
+            // of the table is at `start + k` for every k from `trim` on.
+            let start = first - trim;
+            self.fresh_tables.insert(key, FreshTable { first: start, epoch: 0, ready: Vec::new() });
             self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+                .push((std::ptr::from_ref(heap) as usize, host.id(), first, taken));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5162,19 +5288,11 @@ impl State {
                 }
             }
             // For the title view slots line: what took these dynamic slots,
-            // how many lie before the first entry the shader names, and (of a
-            // table that reaches past the slots the host keeps) which title
-            // slots it read.
-            let lead = group
-                .by_descriptor
-                .first()
-                .map(|&(k, _)| k)
-                .into_iter()
-                .chain(selected.first().copied())
-                .min()
-                .unwrap_or(0);
+            // how many lie before the first entry the shader names, how many
+            // of those were not taken, and (of a table that reaches past the
+            // slots the host keeps) which title slots it read.
             let base = heap.index(table);
-            host.title_fresh(base, n, group.has_cbv, lead);
+            host.title_fresh(base, n, group.has_cbv, named_lead, trim);
             if title_first.is_none()
                 && let Some(base) = base
             {
@@ -5195,10 +5313,10 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            // The whole range: a shader may index past the entries its
-            // used-resource list names (descriptor arrays).
-            for k in 0..n {
-                let index = first + k;
+            // The whole range (from `trim`): a shader may index past the
+            // entries its used-resource list names (descriptor arrays).
+            for k in trim..n {
+                let index = start + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
@@ -5327,7 +5445,7 @@ impl State {
                     }
                 }
             }
-            made.push((slot, first * 32));
+            made.push((slot, start * 32));
         }
         made
     }
@@ -6191,6 +6309,8 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
+    /// The slot the shader is told the table begins at (its run's first,
+    /// less the slots trimmed, [`table_from_first`]).
     first: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
@@ -6742,5 +6862,140 @@ mod record_hash_tests {
         // A threshold of 0 means at least one slot due, not every frame.
         assert!(!super::drain_now(100, 0, 0));
         assert!(super::drain_now(100, 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod table_floor_tests {
+    use super::{TablePlan, table_floors};
+    use victory_shader::ir::Value;
+    use victory_shader::resource::Address;
+    use victory_shader::{ResourceType, RootParam, RootType, UsedResource};
+
+    fn param(root: RootType, slot: u8, range: u32) -> RootParam {
+        RootParam { root, table_offset_dwords: range, sgprs: 1, base_register: 0, user_data: slot, slot }
+    }
+
+    fn at(param: usize, offset: u32, dynamic: Option<u32>) -> ((usize, usize), Address) {
+        ((0, 0), Address { param, offset, dynamic: dynamic.map(Value) })
+    }
+
+    #[test]
+    fn floors_are_the_lowest_constant_read_of_each_table() {
+        let layout = [
+            param(RootType::Table, 0, 0),
+            param(RootType::Constants, 1, 0),
+            param(RootType::Table, 2, 0),
+            param(RootType::Table, 3, 0),
+            param(RootType::Table, 4, 0),
+        ];
+        let reads = [
+            // Table 0: descriptors at 96 and 160 bytes, a data read at 104.
+            at(0, 160, None),
+            at(0, 96, None),
+            at(0, 104, None),
+            // Root constants: not a table.
+            at(1, 0, Some(7)),
+            // Table 2: one read at an offset the code computes.
+            at(2, 64, None),
+            at(2, 256, Some(9)),
+            // Table 3: below its start.
+            at(3, (-32i32) as u32, None),
+            // The code's own constants, title memory by address.
+            at(victory_shader::resource::CODE, 0, None),
+            at(victory_shader::resource::MEMORY, 0, Some(1)),
+        ];
+        let floors = table_floors(&layout, &reads);
+        assert_eq!(floors, vec![(0, Some(96)), (2, None), (3, None), (4, Some(u32::MAX))]);
+    }
+
+    #[test]
+    fn a_table_of_ranges_is_not_known() {
+        // Two parameters of one root slot, the second a range at dword 16.
+        let layout = [param(RootType::Table, 5, 0), param(RootType::Table, 5, 16)];
+        assert_eq!(table_floors(&layout, &[at(0, 64, None)]), vec![(5, None)]);
+        let layout = [param(RootType::Table, 5, 16), param(RootType::Table, 5, 0)];
+        assert_eq!(table_floors(&layout, &[at(1, 64, None)]), vec![(5, None)]);
+    }
+
+    /// A wave32 compute program: root constants in s0..s1, a table in s2
+    /// (root slot 1), two buffer descriptors loaded from it at `offsets`
+    /// (byte offsets; `by_constant`: plus root constant 0 as the SGPR offset),
+    /// one read, one written.
+    fn program(offsets: [u32; 2], by_constant: bool) -> victory_shader::NativeProgram {
+        use victory_shader::native::{ComputeIo, StageIo};
+        use victory_shader::{HwStage, ResourceType, UsedResource};
+        // (Second dwords: offset[20:0], SGPR offset in [31:25], 0x7d null.)
+        let soffset = if by_constant { 0 } else { 0x7D << 25 };
+        let words = [
+            0xBE84_0302u32, // s_mov_b32 s4, s2
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xF408_0202,
+            soffset | offsets[0], // s_load_dwordx4 s[8:11], s[4:5], ...
+            0xF408_0302,
+            soffset | offsets[1], // s_load_dwordx4 s[12:15], s[4:5], ...
+            0xE030_1000,
+            0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+            0xE070_1000,
+            0x8003_0100, // buffer_store_dword v1, v0, s[12:15], 0 offen
+            0xBF81_0000, // s_endpgm
+        ];
+        let used = |kind, dword| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: dword,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot: 1,
+        };
+        victory_shader::NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 2, slot: 1 },
+            ],
+            used: vec![used(ResourceType::Srv, offsets[0] / 4), used(ResourceType::Uav, offsets[1] / 4)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn programs_are_traced_for_their_floors() {
+        // Constant offsets: the lowest is the floor.
+        let floors = super::program_table_floors(&program([0x60, 0x40], false)).expect("traced");
+        assert_eq!(floors, vec![(1, Some(0x40))]);
+        // An offset from a root constant: the table is made whole.
+        let floors = super::program_table_floors(&program([0x60, 0x40], true)).expect("traced");
+        assert_eq!(floors, vec![(1, None)]);
+        let mut plan = TablePlan::new(&program([0x60, 0x40], false).used, &[]);
+        plan.set_floors(&super::program_table_floors(&program([0x60, 0x40], false)).unwrap());
+        assert_eq!(plan.groups[0].floor, Some(2));
+    }
+
+    #[test]
+    fn plans_take_their_floors_by_slot() {
+        let used = |slot: u8, dword: u32| UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: dword,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: slot,
+            slot,
+        };
+        let mut plan = TablePlan::new(&[used(0, 24), used(2, 8), used(3, 0)], &[]);
+        assert!(plan.groups.iter().all(|g| g.floor.is_none()));
+        plan.set_floors(&[(0, Some(96)), (2, None), (3, Some(u32::MAX))]);
+        let floor = |slot: u8| plan.groups.iter().find(|g| g.slot == slot).unwrap().floor;
+        // Bytes to descriptors (32 bytes each).
+        assert_eq!(floor(0), Some(3));
+        assert_eq!(floor(2), None);
+        assert_eq!(floor(3), Some(u32::MAX));
     }
 }

@@ -185,7 +185,9 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                // (The stand-in for the indirect light reads its program's tables at
+                // places the program does not: those are made whole.)
+                let done = translate(&self.container, self.ambient.is_some());
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -234,7 +236,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], whole_tables: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -250,17 +252,28 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let program = programs.into_iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    // With `VICTORY_TABLE_FROM_FIRST=1`: the lowest descriptor of each table
+    // the code reads, traced again from the console program (the cached
+    // translation does not keep it). Not for `whole_tables`.
+    let floors = program
+        .as_ref()
+        .filter(|_| crate::draw::table_from_first() && !whole_tables)
+        .map(|p| {
+            let floors = crate::draw::program_table_floors(p);
+            crate::draw::TABLE_FLOORS[usize::from(floors.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            floors
+        });
+    let used = program.map(|p| p.used).unwrap_or_default();
+    let mut tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    if let Some(Some(floors)) = &floors {
+        tables.set_floors(floors);
+    }
     Ok(Translated {
         host,
         threads,

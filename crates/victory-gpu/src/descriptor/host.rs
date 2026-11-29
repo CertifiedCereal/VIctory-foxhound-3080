@@ -2196,7 +2196,14 @@ mod title_count {
     /// their slots.
     pub(super) const WOULD: usize = 9;
     pub(super) const WOULD_SLOTS: usize = 12;
-    pub(super) const COUNT: usize = 15;
+    /// With `VICTORY_TABLE_FROM_FIRST=1`: tables made afresh from their first
+    /// read descriptor and the slots before it not taken; the slots before
+    /// the first named entry that were taken all the same (the shader may
+    /// read there: a computed offset, or none traced).
+    pub(super) const TRIMMED_TABLES: usize = 15;
+    pub(super) const TRIMMED: usize = 16;
+    pub(super) const TRIM_KEPT: usize = 17;
+    pub(super) const COUNT: usize = 18;
 }
 
 /// What the title does with the high slots of its view heap (from
@@ -2354,12 +2361,19 @@ impl TitleUse {
     /// A table was made afresh ([`HostHeap::title_fresh`]); `kept`: the title
     /// slots the host keeps. Of one that reaches at or past them, the last
     /// slot it reaches and how many such tables there were since the start.
-    fn fresh(&self, kept: u32, first: Option<u32>, n: u32, cbv: bool, lead: u32) -> Option<(u32, u64)> {
+    fn fresh(&self, kept: u32, first: Option<u32>, n: u32, cbv: bool, lead: u32, trimmed: u32) -> Option<(u32, u64)> {
         use title_count::*;
         let (tables, slots) = if cbv { (FRESH_CBV, FRESH_CBV_SLOTS) } else { (FRESH_PAST, FRESH_PAST_SLOTS) };
+        let lead = lead.min(n);
+        let trimmed = trimmed.min(lead);
         self.add(tables, 1);
-        self.add(slots, u64::from(n));
-        self.add(FRESH_LEAD, u64::from(lead.min(n)));
+        self.add(slots, u64::from(n - trimmed));
+        self.add(FRESH_LEAD, u64::from(lead));
+        if crate::draw::table_from_first() || trimmed > 0 {
+            self.add(TRIMMED_TABLES, u64::from(trimmed > 0));
+            self.add(TRIMMED, u64::from(trimmed));
+            self.add(TRIM_KEPT, u64::from(lead - trimmed));
+        }
         let last = first?.saturating_add(n.saturating_sub(1));
         self.highest(1, last);
         if last < kept {
@@ -2887,14 +2901,15 @@ impl HostHeap {
     }
 
     /// A draw's table of `n` title slots from `first` (`None`: one not all in
-    /// the heap) was made afresh in `n` dynamic slots, `lead` of them before
-    /// the first entry its shader names; `cbv`: it holds a constant buffer
+    /// the heap) was made afresh, `lead` of them before the first entry its
+    /// shader names, in the dynamic slots of all but the first `trimmed`
+    /// (`crate::draw::table_from_first`); `cbv`: it holds a constant buffer
     /// (else it was made afresh because it reaches past the slots kept).
-    pub(crate) fn title_fresh(&self, first: Option<u32>, n: u32, cbv: bool, lead: u32) {
+    pub(crate) fn title_fresh(&self, first: Option<u32>, n: u32, cbv: bool, lead: u32, trimmed: u32) {
         let Some(u) = &self.title_use else {
             return;
         };
-        let Some((last, total)) = u.fresh(self.count, first, n, cbv, lead) else {
+        let Some((last, total)) = u.fresh(self.count, first, n, cbv, lead, trimmed) else {
             return;
         };
         if self.count < u.fitted && u.warn_due(1) {
@@ -2957,11 +2972,29 @@ impl HostHeap {
             shown(untabled.highest),
         );
         let per = |n: u64| n as f64 / frames;
+        let trimmed = if crate::draw::table_from_first() {
+            let f = crate::draw::TABLE_FLOORS.each_ref().map(|n| n.load(Relaxed));
+            format!(
+                "; VICTORY_TABLE_FROM_FIRST=1: {:.1} tables per frame made from the first descriptor their shader reads, {:.0} slots \
+                 per frame not taken, {:.0} slots before a named entry taken all the same (the code may read there: an offset it \
+                 computes, or its reads were not traced); since the start {} programs' table reads traced, {} not, {} tables whose \
+                 lowest read is known, {} read at an offset the code computes",
+                per(c[TRIMMED_TABLES]),
+                per(c[TRIMMED]),
+                per(c[TRIM_KEPT]),
+                f[0],
+                f[1],
+                f[2],
+                f[3],
+            )
+        } else {
+            String::new()
+        };
         tracing::info!(
             "dynamic descriptor slots by what took them, per frame: {:.1} tables with constant buffers in {:.0} slots, {:.1} tables \
              without, made afresh only because they reach past the cap, in {:.0} slots ({:.0} slots of both before the first entry \
              their shader names); tables without constant buffers (each once a list) that a cap of {} / {} / {} would make afresh as \
-             well: {:.1} / {:.1} / {:.1} per frame in {:.0} / {:.0} / {:.0} slots",
+             well: {:.1} / {:.1} / {:.1} per frame in {:.0} / {:.0} / {:.0} slots{trimmed}",
             per(c[FRESH_CBV]),
             per(c[FRESH_CBV_SLOTS]),
             per(c[FRESH_PAST]),
@@ -8289,15 +8322,31 @@ mod title_slots_tests {
         let u = TitleUse::new(TITLE, 600_000, 737_855).unwrap();
         let kept = 600_000;
         let c = |i: usize| u.counts[i].load(Relaxed);
-        assert_eq!(u.fresh(kept, Some(10), 40, true, 3), None);
-        assert_eq!(u.fresh(kept, Some(599_990), 20, false, 0), Some((600_009, 1)));
-        assert_eq!(u.fresh(kept, Some(800_000), 300, false, 500), Some((800_299, 2)));
-        assert_eq!(u.fresh(kept, None, 8, true, 0), None);
+        assert_eq!(u.fresh(kept, Some(10), 40, true, 3, 0), None);
+        assert_eq!(u.fresh(kept, Some(599_990), 20, false, 0, 0), Some((600_009, 1)));
+        assert_eq!(u.fresh(kept, Some(800_000), 300, false, 500, 0), Some((800_299, 2)));
+        assert_eq!(u.fresh(kept, None, 8, true, 0, 0), None);
         assert_eq!([c(FRESH_CBV), c(FRESH_CBV_SLOTS), c(FRESH_PAST), c(FRESH_PAST_SLOTS)], [2, 48, 2, 320]);
         // (The lead is at most the table.)
         assert_eq!(c(FRESH_LEAD), 3 + 300);
         assert_eq!([c(PAST_TABLES), c(PAST_TABLES_FITTED)], [2, 1]);
         assert_eq!(u.highest[1].load(Relaxed), 800_300);
+    }
+
+    #[test]
+    fn trimmed_tables_take_fewer_slots() {
+        use title_count::*;
+        let u = TitleUse::new(TITLE, 737_855, 737_855).unwrap();
+        let c = |i: usize| u.counts[i].load(Relaxed);
+        // 40 slots, 10 before the first named entry, 6 of them not taken.
+        u.fresh(737_855, Some(900_000), 40, true, 10, 6);
+        assert_eq!([c(FRESH_CBV), c(FRESH_CBV_SLOTS), c(FRESH_LEAD)], [1, 34, 10]);
+        assert_eq!([c(TRIMMED_TABLES), c(TRIMMED), c(TRIM_KEPT)], [1, 6, 4]);
+        // The last slot it reaches stays the table's.
+        assert_eq!(u.highest[1].load(Relaxed), 900_040);
+        // Never more trimmed than the lead, nor the lead more than the table.
+        u.fresh(737_855, Some(900_000), 8, true, 20, 30);
+        assert_eq!([c(FRESH_CBV_SLOTS), c(FRESH_LEAD), c(TRIMMED)], [34, 18, 14]);
     }
 
     #[test]
