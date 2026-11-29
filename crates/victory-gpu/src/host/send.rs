@@ -105,11 +105,110 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-/// Memory a submission's sends come from, mapped.
+/// Memory a submission's sends come from, mapped: a buffer of its own, or
+/// (`VICTORY_SEND_BLOCKS=1`) a slice of a shared block at `base`.
 pub(super) struct Memory {
     buffer: ID3D12Resource,
+    /// The slice's first byte in the CPU's mapping (`base` included).
     data: usize,
     size: u64,
+    /// Where the slice begins in `buffer`.
+    base: u64,
+    /// The block the slice is cut from: held while the submission is in the
+    /// air; the block is cut afresh once nothing holds it but [`BLOCKS`].
+    block: Option<std::sync::Arc<Block>>,
+}
+
+/// Whether submissions' sends are cut from shared blocks of [`BLOCK`] bytes
+/// (`VICTORY_SEND_BLOCKS=1`; off: a buffer of at least 8 MiB each, as before).
+///
+/// Why: every submission took a buffer of its own of at least 8 MiB, rounded
+/// up to a power of two, for what are mostly a few hundred KB; some 24
+/// submissions a frame with two to three frames in the air held 400 to 600 MB,
+/// and with [`kept`] at 128 MB on a PC of 32 GB the rest was let go and made
+/// again: in a moving run 1,402 buffers made, 6.7 s waiting for them to be
+/// resident on the submitting thread (`VICTORY_RESIDENT_SITES`, run
+/// fp-sites2-move, 2026-11-29). Cut from blocks, a frame's sends take about
+/// what they are (45-65 MB), and blocks are made once.
+fn blocks_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BLOCKS").is_some_and(|v| v == "1"))
+}
+
+/// A shared block's bytes; sends bigger than half of it get a buffer of their own.
+const BLOCK: u64 = 64 << 20;
+
+/// Blocks of no submission in the air kept beyond this (bytes) are let go.
+const BLOCKS_KEPT: u64 = 256 << 20;
+
+/// A block that sends are cut from, mapped.
+pub(super) struct Block {
+    buffer: ID3D12Resource,
+    data: usize,
+}
+
+// SAFETY: a D3D12 object (free-threaded) and its mapping; each slice of it is
+// written by the one thread that cut it, before its submission is sent.
+unsafe impl Send for Block {}
+unsafe impl Sync for Block {}
+
+/// The blocks and the bytes cut from each since it was last free. A block is
+/// free when nothing but this list holds it (every slice cut from it was given
+/// back, its submission run).
+static BLOCKS: Mutex<Vec<(std::sync::Arc<Block>, u64)>> = Mutex::new(Vec::new());
+
+/// Since the start: blocks made, slices cut.
+pub(super) static BLOCK_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A slice of `size` bytes cut from a block ([`blocks_on`]), or `None` when the
+/// sends are too big for one (or no block could be made).
+fn slice(host: &Host, size: u64) -> Option<Memory> {
+    if size > BLOCK / 2 {
+        return None;
+    }
+    let size = size.next_multiple_of(256);
+    let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    // Free blocks start again from their first byte; those past what is
+    // kept go.
+    let mut free_bytes = 0;
+    blocks.retain_mut(|(block, used)| {
+        if std::sync::Arc::strong_count(block) > 1 {
+            return true;
+        }
+        *used = 0;
+        free_bytes += BLOCK;
+        if free_bytes > BLOCKS_KEPT {
+            free_bytes -= BLOCK;
+            return false;
+        }
+        true
+    });
+    let at = blocks.iter().position(|(_, used)| used + size <= BLOCK);
+    let i = match at {
+        Some(i) => i,
+        None => {
+            let mapped = if on_card() { host.mapped_card_buffer(BLOCK, false) } else { None };
+            let (buffer, data) = match mapped {
+                Some(made) => made,
+                None => host.upload_buffer(BLOCK)?,
+            };
+            name(&buffer, || "a block that submissions' sends are cut from".into());
+            BLOCK_STATS[0].fetch_add(1, Ordering::Relaxed);
+            blocks.push((std::sync::Arc::new(Block { buffer, data: data as usize }), 0));
+            blocks.len() - 1
+        }
+    };
+    let (block, used) = &mut blocks[i];
+    let base = *used;
+    *used += size;
+    BLOCK_STATS[1].fetch_add(1, Ordering::Relaxed);
+    Some(Memory {
+        buffer: block.buffer.clone(),
+        data: block.data + base as usize,
+        size,
+        base,
+        block: Some(block.clone()),
+    })
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -142,6 +241,11 @@ fn on_card() -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    if blocks_on()
+        && let Some(cut) = slice(host, size)
+    {
+        return Some(cut);
+    }
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
@@ -162,11 +266,17 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        base: 0,
+        block: None,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    if memory.block.is_some() {
+        // (The block is free again once no slice of it is held.)
+        return;
+    }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -280,7 +390,9 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe {
+                    list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, self.memory.base + from, n as u64);
+                };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -307,7 +419,7 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress() + self.memory.base);
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;

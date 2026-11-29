@@ -333,7 +333,28 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
+#[track_caller]
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_at(device, object, std::panic::Location::caller())
+}
+
+/// Whether [`resident_at`] notes where it is asked from (`VICTORY_RESIDENT_SITES=1`): calls and time by
+/// the first caller outside the memory makers (they pass `#[track_caller]` on), in the line every
+/// 20,000 calls.
+fn resident_sites() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENT_SITES").is_some_and(|v| v == "1"))
+}
+
+/// [`resident_sites`]: (where, calls, microseconds).
+static RESIDENT_SITES: Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = Mutex::new(Vec::new());
+
+/// [`resident`], noted as asked from `site`.
+pub(crate) fn resident_at(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    site: &'static std::panic::Location<'static>,
+) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -345,6 +366,16 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
+    if resident_sites() {
+        let mut sites = RESIDENT_SITES.lock().unwrap_or_else(|e| e.into_inner());
+        match sites.iter_mut().find(|s| s.0.file() == site.file() && s.0.line() == site.line()) {
+            Some(s) => {
+                s.1 += 1;
+                s.2 += us;
+            }
+            None => sites.push((site, 1, us)),
+        }
+    }
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
@@ -354,6 +385,16 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
             RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
+        if resident_sites() && n.is_multiple_of(20_000) {
+            let mut sites = RESIDENT_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            sites.sort_by_key(|s| std::cmp::Reverse(s.2));
+            let top: Vec<String> = sites
+                .iter()
+                .take(12)
+                .map(|s| format!("{}:{} {} calls {:.0} ms", s.0.file(), s.0.line(), s.1, s.2 as f64 / 1000.0))
+                .collect();
+            tracing::info!("new memory waited for, by where it was asked (VICTORY_RESIDENT_SITES): {}", top.join("; "));
+        }
     }
     made
 }
@@ -2423,6 +2464,25 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// The most bytes of scratch chunks kept while no list holds them, when set
+/// (`VICTORY_SCRATCH_KEPT_MB`; unset: [`SPARE_KEPT`], or [`SPARE_MOST`] on a PC
+/// of 32 GB or less).
+///
+/// Why: on a PC of 32 GB the 128 MB kept are less than what some 240 lists a
+/// frame with two to three frames in the air hold, so chunks given back past
+/// it were freed and made again within the frame: in a moving run 36,708
+/// chunks made, 14.2 s waiting for them to be resident on the threads that
+/// translate lists (`VICTORY_RESIDENT_SITES`, run fp-sb1-move, 2026-11-29).
+/// Under memory pressure the kept ones still go ([`trim_spare_chunks`]).
+fn scratch_kept() -> Option<u64> {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    MB.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_KEPT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20)
+    })
+    .as_ref()
+    .copied()
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2455,11 +2515,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                let limit = scratch_kept().unwrap_or(if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
-                };
+                });
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -4388,11 +4448,13 @@ fn late_line(frames: f64) {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
-                 taking them out of the CPU sides",
+                 taking them out of the CPU sides; since the start {} blocks made, {} slices cut from them (VICTORY_SEND_BLOCKS)",
                 t[0] / (1 << 20) as f64,
                 t[1],
                 t[2],
                 t[3] / 1000.0,
+                send::BLOCK_STATS[0].load(Ordering::Relaxed),
+                send::BLOCK_STATS[1].load(Ordering::Relaxed),
             );
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -9852,7 +9914,9 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9887,7 +9951,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_at(&self.device, b, site)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -11170,6 +11234,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
@@ -11181,7 +11246,9 @@ impl Host {
     }
 
     /// [`Host::shared_buffer`], made now.
+    #[track_caller]
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11219,7 +11286,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_at(&self.device, b, site)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -11270,7 +11337,9 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         if !self.mapped_card_memory() {
             return None;
         }
@@ -11313,7 +11382,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_at(&self.device, b, site)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -11334,7 +11403,9 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let site = std::panic::Location::caller();
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11371,7 +11442,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_at(&self.device, b, site))).and_then(|()| mapped(&self.device));
         if made.is_ok()
             && let Some(b) = &buffer
         {
