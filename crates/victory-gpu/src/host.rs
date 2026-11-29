@@ -1459,7 +1459,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// (`VICTORY_ALIAS_TARGETS`) Which title pages the list's targets on
     /// shared pages touch, for the aliasing barriers (`crate::alias_rt`).
-    alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
+    alias_tracker: Mutex<crate::alias_rt::ListAliases>,
     /// (Scarlet port, `VICTORY_PLANE_NOW`) Depth planes used since the last
     /// draw or dispatch before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): counted, and with `VICTORY_PLANE_NOW=1` the
@@ -6546,11 +6546,18 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        for list in runs {
+        for (at, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
+            // (`VICTORY_ALIAS_BARRIERS=owner`) An ExecuteCommandLists call
+            // begins with this list's prelude: the submission's first, and
+            // sent ahead each part's first (the calls below). Everything sent
+            // before has finished and been flushed when it starts.
+            if at == 0 || late && parts.contains(&at) {
+                crate::alias_rt::queue_boundary();
+            }
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
@@ -7465,15 +7472,27 @@ impl HostList {
                 .alias_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_touch(copy.serial, &copy, &alias.footprint, wanted)
+                .touch(&copy, &alias.footprint, wanted)
         {
             self.flush_indirect();
             self.changed_something();
             crate::alias_rt::barrier_in_list();
             // SAFETY: an open list and a live texture (the list's states hold it).
-            unsafe { self.list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(texture)]) };
+            unsafe { self.list.ResourceBarrier(&[crate::alias_rt::barrier_now(texture)]) };
         }
         out
+    }
+
+    /// (`VICTORY_ALIAS_TARGETS`) The title records an aliasing barrier that
+    /// names no resource before it: with `VICTORY_ALIAS_BARRIERS=owner`, the
+    /// list's writes after it need none of ours for what came before.
+    pub(crate) fn alias_title_sync(&self) {
+        if self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).title_sync() {
+            // Reads after it are looked at again (the readers' "nothing
+            // changed since" would leave them out of the tracker): a target
+            // read only after that point is still seen read there.
+            self.changed_something();
+        }
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -7502,11 +7521,11 @@ impl HostList {
                 .alias_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_touch(copy.serial, copy, &alias.footprint, wanted)
+                .touch(copy, &alias.footprint, wanted)
         {
             crate::alias_rt::barrier_in_list();
             // SAFETY: an open list and a live texture (the list's states hold it).
-            unsafe { self.list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(&copy.texture)]) };
+            unsafe { self.list.ResourceBarrier(&[crate::alias_rt::barrier_now(&copy.texture)]) };
         }
         if let Some(before) = before {
             let barrier = transition(
@@ -7842,15 +7861,38 @@ impl HostList {
         // (`VICTORY_ALIAS_TARGETS` only) Targets on the title's pages whose
         // first touch in this list is a write over pages another target wrote
         // last, in a list submitted before: their aliasing barriers first
-        // (`crate::alias_rt::resolve_prelude`, which also notes this list's
-        // writes). Held here while the prelude is recorded.
+        // (`crate::alias_rt::resolve_prelude_for`, which also notes this
+        // list's writes). Held here while the prelude is recorded. With
+        // `VICTORY_ALIAS_BARRIERS=owner`: one barrier with no resources, and
+        // only where no ExecuteCommandLists boundary or aliasing barrier lies
+        // between; with `=all` the twin copies above are counted too.
         let aliased = if crate::alias_rt::on() {
-            crate::alias_rt::resolve_prelude(&self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()))
+            let copies: Vec<Vec<(u64, crate::alias_rt::AliasFootprint, u32)>> =
+                if crate::alias_rt::barriers() == crate::alias_rt::Barriers::Owner && crate::alias_rt::twinned_too() {
+                    syncs
+                        .iter()
+                        .map(|(depth, twin, colour)| {
+                            let (from, to) = if *colour { (depth, &twin.colour) } else { (&twin.colour, depth) };
+                            [(from, COPY_SOURCE), (to, COPY_DEST)]
+                                .into_iter()
+                                .filter_map(|(t, state)| t.aliased.as_ref().map(|a| (t.serial, a.footprint.clone(), state)))
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            crate::alias_rt::resolve_prelude_for(&self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()), &copies)
         } else {
-            Vec::new()
+            crate::alias_rt::PreludeAliasing::default()
         };
-        for copy in &aliased {
+        for copy in &aliased.textures {
             aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
+        }
+        // (A barrier before the first twin copy goes first, before the copies'
+        // transitions.)
+        if aliased.first || aliased.before_copy.first().copied().unwrap_or(false) {
+            aliasing.push(crate::alias_rt::any_aliasing_barrier());
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
@@ -7858,7 +7900,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && aliasing.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && aliasing.is_empty() && !aliased.last {
             return None;
         }
         // A prelude of the shared pool ([`prelude_pool`]), or the list's own.
@@ -7885,11 +7927,20 @@ impl HostList {
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
-                for (depth, twin, colour) in &syncs {
+                for (i, (depth, twin, colour)) in syncs.iter().enumerate() {
+                    // (`VICTORY_ALIAS_BARRIERS=owner` with `=all`: a twin copy
+                    // onto pages an earlier one used; the first's went first.)
+                    if i > 0 && aliased.before_copy.get(i).copied().unwrap_or(false) {
+                        list.ResourceBarrier(&[crate::alias_rt::any_aliasing_barrier()]);
+                    }
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads {
                     upload.record(list);
+                }
+                // (The same: the list writes pages the twin copies used.)
+                if aliased.last {
+                    list.ResourceBarrier(&[crate::alias_rt::any_aliasing_barrier()]);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);

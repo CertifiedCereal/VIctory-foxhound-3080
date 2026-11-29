@@ -912,6 +912,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        // (`VICTORY_ALIAS_TARGETS`) The title's aliasing barriers, counted;
+        // one that names no resource before it and reaches the host list
+        // waits for everything before it, so with
+        // `VICTORY_ALIAS_BARRIERS=owner` the targets this batch moves to write
+        // states need none of ours (told before the transitions below).
+        if crate::alias_rt::on() {
+            let mut waits_for_all = false;
+            for b in barriers.iter().filter(|b| b.kind == 1) {
+                let named = |r: This| crate::resource::host_resource(r).is_some();
+                let kept = (b.first.is_null() || named(b.first)) && (b.second == 0 || named(b.second as This));
+                crate::alias_rt::title_aliasing(b.first.is_null(), kept);
+                waits_for_all |= kept && b.first.is_null();
+            }
+            if waits_for_all {
+                list.alias_title_sync();
+            }
+        }
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))

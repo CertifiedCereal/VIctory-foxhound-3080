@@ -61,8 +61,46 @@ use crate::host::Host;
 
 /// The host's tile and the console's page.
 const TILE_BYTES: u64 = 64 << 10;
-/// Tiles of a heap of a section (16 MiB; less at a section's end).
+/// Tiles of a heap of a section by default (16 MiB; less at a section's end).
 const CHUNK_TILES: u32 = 256;
+/// Tiles of 2 MiB: NVIDIA compresses tiled resources best with their tile
+/// mappings 2 MiB aligned ("Align updates to tiles resources at a 2-MB
+/// granularity for optimal compression", Advanced API Performance: Memory and
+/// Resources).
+const TILES_2MB: u32 = 32;
+
+fn chunk_tiles_of(value: Option<&str>) -> u32 {
+    match value.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
+        Some(mb @ (2 | 4 | 8 | 16)) => mb * 16,
+        _ => CHUNK_TILES,
+    }
+}
+
+/// Tiles of a heap of a section (`VICTORY_ALIAS_HEAP_MB`: 2, 4, 8 or 16 MiB;
+/// unset 16). Smaller heaps back fewer of the section's pages no aliased
+/// target uses, in more heaps.
+fn chunk_tiles() -> u32 {
+    static TILES: OnceLock<u32> = OnceLock::new();
+    *TILES.get_or_init(|| chunk_tiles_of(std::env::var("VICTORY_ALIAS_HEAP_MB").ok().as_deref()))
+}
+
+/// Only targets on 2 MiB-aligned runs of the title's pages
+/// (`VICTORY_ALIAS_ALIGNED=1`; unset: all), for telling whether the card
+/// leaves the others uncompressed.
+fn aligned_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_ALIGNED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the texture's tiles, in order, lie on the title's pages `used` in
+/// runs of 32 that start at a multiple of 32 (the last run may be shorter):
+/// then each 2 MiB of the texture maps onto 2 MiB of one heap, aligned.
+fn two_mb_aligned(used: &[u32]) -> bool {
+    !used.is_empty()
+        && used
+            .chunks(TILES_2MB as usize)
+            .all(|run| run[0] % TILES_2MB == 0 && run.windows(2).all(|w| w[1] == w[0] + 1))
+}
 /// Tiles of a heap of padding tiles (4 MiB).
 const OVERFLOW_CHUNK_TILES: u32 = 64;
 /// The most padding tiles a texture may take.
@@ -140,7 +178,18 @@ const ST_MOVED: usize = 12;
 /// The card's memory in use, at its highest of the lines' looks.
 const ST_CARD_PEAK: usize = 13;
 const ST_NOMINAL_PEAK: usize = 14;
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Bytes of the padding heaps now (of `ST_PHYSICAL`).
+const ST_PADDING_HEAPS: usize = 15;
+/// Pages of the sections' heaps under at least one live aliased texture.
+const ST_COVERED: usize = 16;
+/// Aliased textures alive on 2 MiB-aligned runs of pages, and their bytes;
+/// the others' bytes.
+const ST_ALIGNED: usize = 17;
+const ST_ALIGNED_BYTES: usize = 18;
+const ST_UNALIGNED_BYTES: usize = 19;
+/// Not aliased: not on 2 MiB-aligned runs (`VICTORY_ALIAS_ALIGNED=1`).
+const ST_LEFT_UNALIGNED: usize = 20;
+static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
 /// Bytes of our heaps now.
 pub(crate) fn allocated_bytes() -> u64 {
@@ -183,6 +232,7 @@ fn tiers(device: &ID3D12Device) -> (bool, i32) {
 pub(crate) struct HeapChunk {
     heap: ID3D12Heap,
     bytes: u64,
+    padding: bool,
 }
 
 // SAFETY: Direct3D heaps are free-threaded.
@@ -191,16 +241,73 @@ unsafe impl Send for HeapChunk {}
 unsafe impl Sync for HeapChunk {}
 
 impl HeapChunk {
-    fn counted(heap: ID3D12Heap, bytes: u64) -> HeapChunk {
+    fn counted(heap: ID3D12Heap, bytes: u64, padding: bool) -> HeapChunk {
         let now = STATS[ST_PHYSICAL].fetch_add(bytes, Ordering::Relaxed) + bytes;
         STATS[ST_PHYSICAL_PEAK].fetch_max(now, Ordering::Relaxed);
-        HeapChunk { heap, bytes }
+        if padding {
+            STATS[ST_PADDING_HEAPS].fetch_add(bytes, Ordering::Relaxed);
+        }
+        HeapChunk { heap, bytes, padding }
     }
 }
 
 impl Drop for HeapChunk {
     fn drop(&mut self) {
         STATS[ST_PHYSICAL].fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.padding {
+            STATS[ST_PADDING_HEAPS].fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How many live aliased textures lie on each page of each section, for the
+/// share of the sections' heaps that no target uses ([`line`]).
+#[derive(Default)]
+struct Cover {
+    /// By section: textures on each page, and the pages with any.
+    sections: HashMap<usize, (Vec<u32>, u64)>,
+}
+
+impl Cover {
+    /// Returns the change in pages with any texture.
+    fn add(&mut self, fp: &AliasFootprint, up: bool) -> i64 {
+        let (counts, any) = self.sections.entry(fp.section).or_default();
+        let mut change = 0i64;
+        for &(start, count) in &fp.ranges {
+            let (lo, hi) = (start as usize, start as usize + count as usize);
+            if counts.len() < hi {
+                counts.resize(hi, 0);
+            }
+            for c in &mut counts[lo..hi] {
+                if up {
+                    *c += 1;
+                    if *c == 1 {
+                        change += 1;
+                    }
+                } else if *c > 0 {
+                    *c -= 1;
+                    if *c == 0 {
+                        change -= 1;
+                    }
+                }
+            }
+        }
+        *any = any.saturating_add_signed(change);
+        if *any == 0 {
+            self.sections.remove(&fp.section);
+        }
+        change
+    }
+}
+
+static COVER: std::sync::LazyLock<Mutex<Cover>> = std::sync::LazyLock::new(Default::default);
+
+fn cover(fp: &AliasFootprint, up: bool) {
+    let change = COVER.lock().unwrap_or_else(|e| e.into_inner()).add(fp, up);
+    if change >= 0 {
+        STATS[ST_COVERED].fetch_add(change.unsigned_abs(), Ordering::Relaxed);
+    } else {
+        STATS[ST_COVERED].fetch_sub(change.unsigned_abs(), Ordering::Relaxed);
     }
 }
 
@@ -278,12 +385,21 @@ pub(crate) struct Aliased {
     overflow: Vec<(usize, u32)>,
     nominal: u64,
     watched: (usize, u64),
+    /// On 2 MiB-aligned runs of the title's pages ([`two_mb_aligned`]).
+    aligned: bool,
 }
 
 impl Drop for Aliased {
     fn drop(&mut self) {
         STATS[ST_ALIVE].fetch_sub(1, Ordering::Relaxed);
         STATS[ST_NOMINAL].fetch_sub(self.nominal, Ordering::Relaxed);
+        if self.aligned {
+            STATS[ST_ALIGNED].fetch_sub(1, Ordering::Relaxed);
+            STATS[ST_ALIGNED_BYTES].fetch_sub(self.nominal, Ordering::Relaxed);
+        } else {
+            STATS[ST_UNALIGNED_BYTES].fetch_sub(self.nominal, Ordering::Relaxed);
+        }
+        cover(&self.footprint, false);
         if !self.overflow.is_empty() {
             STATS[ST_OVERFLOW].fetch_sub(self.overflow.len() as u64, Ordering::Relaxed);
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -549,6 +665,522 @@ pub(crate) fn barrier_in_list() {
     STATS[ST_IN_LIST].fetch_add(1, Ordering::Relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// `VICTORY_ALIAS_BARRIERS`: where the aliasing barriers go.
+//
+// What Direct3D 12 asks, and what the `owner` mode relies on:
+// - An aliasing barrier is a synchronisation: work before it on the queue
+//   finishes and its writes are flushed before work after it starts. With a
+//   null "before" resource it waits for everything ("Under the covers, an
+//   Aliasing Barrier typically blocks all GPU execution until all preceding
+//   work is finished", the enhanced barriers spec, "Aliasing Barriers Are Very
+//   Expensive"). One with both resources null is the same wait.
+// - "D3D12 requires a full finish and flush of all GPU work at
+//   ExecuteCommandLists completion" (same spec), and the runtime builds the
+//   legacy ResourceBarrier on the enhanced barriers: so two uses of the same
+//   memory in different ExecuteCommandLists calls on one queue never overlap,
+//   and the spec's aliasing steps say of the wait for the old resource: "Not
+//   needed if the access occurred in a different ExecuteCommandLists scope".
+//   Lists inside one call get no such wait: "any subresources accessed by two
+//   or more commands in the same queue without an intervening barrier (or by
+//   completion of an ExecuteCommandLists scope) are potentially being accessed
+//   simultaneously".
+// - A clear, a discard or a full copy is not a synchronisation. It is what a
+//   render target or depth texture needs after another resource used its
+//   memory (its compression data starts undefined): the title clears its
+//   targets. The barrier does not do that for it, so leaving a barrier out
+//   where a boundary already waited changes nothing there.
+// - NVIDIA: "Use a single NULL-to-NULL aliasing resource barrier rather than
+//   many (for example, 200+) resource-to-NULL barriers" (Advanced API
+//   Performance: Barriers).
+// So with `owner` a write over pages another target used needs a barrier
+// only when nothing of that kind lies between that use and the write: no
+// ExecuteCommandLists boundary, no aliasing barrier of ours, none of the
+// title's that names no "before" resource. And it gets one barrier with no
+// resources, wherever several targets need it at once.
+
+/// Where the aliasing barriers go (`VICTORY_ALIAS_BARRIERS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Barriers {
+    /// Unset (or `each`): as first ported. At every change of a page's last
+    /// writer, one barrier naming the new texture, whatever lies between.
+    Each,
+    /// `owner`: only where no ExecuteCommandLists boundary or aliasing
+    /// barrier lies between another target's last use of the pages and the
+    /// write; one barrier with no resources ([`OwnerListTracker`],
+    /// [`PageClock`]).
+    Owner,
+    /// `none`: none at all. For measuring only: two targets of one
+    /// ExecuteCommandLists call may then overlap on the card.
+    None,
+}
+
+fn barriers_of(value: Option<&str>) -> Barriers {
+    match value.map(str::trim) {
+        Some("owner") => Barriers::Owner,
+        Some("none") => Barriers::None,
+        _ => Barriers::Each,
+    }
+}
+
+/// The barrier mode (said once, when the switch is on).
+pub(crate) fn barriers() -> Barriers {
+    static MODE: OnceLock<Barriers> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = barriers_of(std::env::var("VICTORY_ALIAS_BARRIERS").ok().as_deref());
+        if on() {
+            match mode {
+                Barriers::Each => {}
+                Barriers::Owner => tracing::info!(
+                    "render targets on shared pages: an aliasing barrier only where no ExecuteCommandLists boundary or aliasing barrier lies between another target's use of the pages and the write, one with no resources (VICTORY_ALIAS_BARRIERS=owner)"
+                ),
+                Barriers::None => tracing::warn!(
+                    "render targets on shared pages: NO aliasing barriers (VICTORY_ALIAS_BARRIERS=none): for measuring only, targets of one ExecuteCommandLists call may overlap on the card"
+                ),
+            }
+        }
+        mode
+    })
+}
+
+/// An aliasing barrier with no resources: everything before it on the queue
+/// finishes before anything after it starts.
+pub(crate) fn any_aliasing_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// The barrier a list records before a write that needs one: naming the
+/// texture (`each`, as first ported), or none (`owner`).
+pub(crate) fn barrier_now(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    match barriers() {
+        Barriers::Owner => any_aliasing_barrier(),
+        _ => aliasing_barrier(texture),
+    }
+}
+
+/// Pages `[start, end)` of `section` as one list last touched them: by
+/// `serial`, after the list's `epoch`-th point that waits for everything
+/// before it; `mixed` if another texture touched them too since that point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Touch {
+    section: usize,
+    start: u32,
+    end: u32,
+    serial: u64,
+    epoch: u32,
+    mixed: bool,
+}
+
+/// What one list does with aliased textures, for `VICTORY_ALIAS_BARRIERS=owner`.
+/// Its points that wait for everything before them (its "epochs"): our own
+/// barriers in it and the title's aliasing barriers that name no "before"
+/// resource. A write needs a barrier in the list when another texture touched
+/// the pages since the list's last such point; one before the list's first
+/// such point is left to its submission ([`PageClock::submit`]), which knows
+/// what lists before it did.
+#[derive(Default)]
+pub(crate) struct OwnerListTracker {
+    /// Disjoint, sorted by (section, start).
+    spans: Vec<Touch>,
+    /// The points so far.
+    epoch: u32,
+    /// Writes before the list's first point, one per texture.
+    early_writes: Vec<(u64, AliasFootprint)>,
+    /// Writes over pages another texture touched earlier in the list, with
+    /// a point between already (counted).
+    covered: u64,
+}
+
+impl OwnerListTracker {
+    pub(crate) fn clear(&mut self) {
+        self.spans.clear();
+        self.epoch = 0;
+        self.early_writes.clear();
+        self.covered = 0;
+    }
+
+    /// The list records something that waits for all work before it (an
+    /// aliasing barrier of the title's that names no "before" resource).
+    pub(crate) fn sync_point(&mut self) {
+        self.epoch += 1;
+    }
+
+    /// Texture `serial` over `fp` goes to `wanted_state` (a host state).
+    /// Returns whether the caller must record a barrier now, before it.
+    pub(crate) fn record_touch(&mut self, serial: u64, fp: &AliasFootprint, wanted_state: u32) -> bool {
+        let write = wanted_state & WRITE_STATES != 0;
+        let mut now = false;
+        if write {
+            let (unsynced, synced) = self.others(serial, fp);
+            if unsynced {
+                self.epoch += 1;
+                now = true;
+            } else if synced {
+                self.covered += 1;
+            }
+            if self.epoch == 0 && !self.early_writes.iter().any(|w| w.0 == serial) {
+                self.early_writes.push((serial, fp.clone()));
+            }
+        }
+        for &(start, count) in &fp.ranges {
+            touch_range(&mut self.spans, fp.section, start, start.saturating_add(count), serial, self.epoch);
+        }
+        now
+    }
+
+    /// Whether other textures touched pages of `fp` in this list: since its
+    /// last point, and before it.
+    fn others(&self, serial: u64, fp: &AliasFootprint) -> (bool, bool) {
+        let (mut unsynced, mut synced) = (false, false);
+        for &(start, count) in &fp.ranges {
+            let end = start.saturating_add(count);
+            for s in &self.spans {
+                if s.section < fp.section || (s.section == fp.section && s.end <= start) {
+                    continue;
+                }
+                if s.section > fp.section || s.start >= end {
+                    break;
+                }
+                if s.serial != serial || s.mixed {
+                    if s.epoch == self.epoch {
+                        unsynced = true;
+                    } else {
+                        synced = true;
+                    }
+                }
+            }
+        }
+        (unsynced, synced)
+    }
+}
+
+/// Marks `[start, end)` of `section` as touched last by `serial` after point
+/// `epoch` (mixed where another texture touched it after that point too),
+/// keeping `spans` disjoint, sorted and joined.
+fn touch_range(spans: &mut Vec<Touch>, section: usize, start: u32, end: u32, serial: u64, epoch: u32) {
+    if start >= end {
+        return;
+    }
+    let fresh = |a: u32, b: u32| Touch { section, start: a, end: b, serial, epoch, mixed: false };
+    let mut out = Vec::with_capacity(spans.len() + 3);
+    let mut cursor = start;
+    for &s in spans.iter() {
+        if s.section < section || (s.section == section && s.end <= start) {
+            out.push(s);
+            continue;
+        }
+        if s.section > section || s.start >= end {
+            if cursor < end {
+                out.push(fresh(cursor, end));
+                cursor = end;
+            }
+            out.push(s);
+            continue;
+        }
+        if s.start < start {
+            out.push(Touch { end: start, ..s });
+        }
+        let (lo, hi) = (s.start.max(start), s.end.min(end));
+        if cursor < lo {
+            out.push(fresh(cursor, lo));
+        }
+        let mixed = s.epoch == epoch && (s.mixed || s.serial != serial);
+        out.push(Touch { mixed, ..fresh(lo, hi) });
+        cursor = hi;
+        if s.end > end {
+            out.push(Touch { start: end, ..s });
+        }
+    }
+    if cursor < end {
+        out.push(fresh(cursor, end));
+    }
+    spans.clear();
+    for s in out {
+        match spans.last_mut() {
+            Some(last)
+                if last.section == s.section
+                    && last.end == s.start
+                    && last.serial == s.serial
+                    && last.epoch == s.epoch
+                    && last.mixed == s.mixed =>
+            {
+                last.end = s.end;
+            }
+            _ => spans.push(s),
+        }
+    }
+}
+
+/// A page's last use on the queue (`seq` 0: none yet): after which of the
+/// queue's points, by which texture, and whether another touched it too
+/// after that point.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct PageUse {
+    seq: u64,
+    serial: u64,
+    mixed: bool,
+}
+
+/// How a list's writes over pages other textures used came out at its
+/// submission (counted).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Resolved {
+    /// A barrier is needed before the list.
+    pub(crate) barrier: bool,
+    /// Textures whose write needed it.
+    pub(crate) needed: u32,
+    /// Textures with an ExecuteCommandLists boundary between (none needed).
+    pub(crate) by_boundary: u32,
+    /// Textures with an aliasing barrier between already.
+    pub(crate) by_barrier: u32,
+}
+
+/// The one direct queue's points that wait for everything before them, in
+/// submission order (`VICTORY_ALIAS_BARRIERS=owner`): its ExecuteCommandLists
+/// boundaries and the aliasing barriers with no "before" resource in its
+/// lists and preludes; and every page's last use counted in them.
+pub(crate) struct PageClock {
+    /// The points so far (from 1).
+    now: u64,
+    /// `now` at the last ExecuteCommandLists boundary.
+    last_boundary: u64,
+    sections: HashMap<usize, Vec<PageUse>>,
+}
+
+impl Default for PageClock {
+    fn default() -> Self {
+        Self { now: 1, last_boundary: 0, sections: HashMap::new() }
+    }
+}
+
+impl PageClock {
+    /// A new ExecuteCommandLists call on the queue starts: everything sent
+    /// before has finished and been flushed when it begins.
+    pub(crate) fn boundary(&mut self) {
+        self.now += 1;
+        self.last_boundary = self.now;
+    }
+
+    /// A list is submitted: whether a barrier is needed before it (one of
+    /// its writes before its first point lies over pages another texture used
+    /// since the queue's last point); then the pages take its touches.
+    pub(crate) fn submit(&mut self, list: &OwnerListTracker) -> Resolved {
+        let mut out = Resolved::default();
+        let t = self.now;
+        for (serial, fp) in &list.early_writes {
+            let (mut unsynced, mut boundary, mut barrier) = (false, false, false);
+            if let Some(uses) = self.sections.get(&fp.section) {
+                for &(start, count) in &fp.ranges {
+                    let lo = (start as usize).min(uses.len());
+                    let hi = (start as usize).saturating_add(count as usize).min(uses.len());
+                    for u in &uses[lo..hi] {
+                        if u.seq == 0 || (u.serial == *serial && !u.mixed) {
+                            continue;
+                        }
+                        if u.seq == t {
+                            unsynced = true;
+                        } else if self.last_boundary > u.seq {
+                            boundary = true;
+                        } else {
+                            barrier = true;
+                        }
+                    }
+                }
+            }
+            if unsynced {
+                out.needed += 1;
+            } else if boundary {
+                out.by_boundary += 1;
+            } else if barrier {
+                out.by_barrier += 1;
+            }
+        }
+        out.barrier = out.needed > 0;
+        if out.barrier {
+            self.now += 1;
+        }
+        let base = self.now;
+        for s in &list.spans {
+            let seq = base + u64::from(s.epoch);
+            let uses = self.sections.entry(s.section).or_default();
+            if uses.len() < s.end as usize {
+                uses.resize(s.end as usize, PageUse::default());
+            }
+            for u in &mut uses[s.start as usize..s.end as usize] {
+                if u.seq == seq {
+                    u.mixed |= s.mixed || u.serial != s.serial;
+                    u.serial = s.serial;
+                } else {
+                    *u = PageUse { seq, serial: s.serial, mixed: s.mixed };
+                }
+            }
+        }
+        self.now = base + u64::from(list.epoch);
+        out
+    }
+
+    /// The title let go of `section`.
+    pub(crate) fn section_gone(&mut self, section: usize) {
+        self.sections.remove(&section);
+    }
+}
+
+/// The queue's points (`VICTORY_ALIAS_BARRIERS=owner`).
+static CLOCK: std::sync::LazyLock<Mutex<PageClock>> = std::sync::LazyLock::new(Default::default);
+
+/// What one host list does with aliased textures, in whichever mode.
+#[derive(Default)]
+pub(crate) struct ListAliases {
+    each: ListAliasTracker,
+    owner: OwnerListTracker,
+}
+
+impl ListAliases {
+    pub(crate) fn clear(&mut self) {
+        self.each.clear();
+        self.owner.clear();
+    }
+
+    /// Aliased host texture `copy` over `fp` goes to `wanted` (a host
+    /// state). Returns whether the caller must record [`barrier_now`] first.
+    pub(crate) fn touch(&mut self, copy: &Arc<crate::resource::HostTexture>, fp: &AliasFootprint, wanted: u32) -> bool {
+        match barriers() {
+            Barriers::Each => self.each.record_touch(copy.serial, copy, fp, wanted),
+            Barriers::Owner => self.owner.record_touch(copy.serial, fp, wanted),
+            Barriers::None => false,
+        }
+    }
+
+    /// The title recorded an aliasing barrier that names no "before"
+    /// resource (`owner` only: a point that waits for everything before).
+    /// Returns whether it counted.
+    pub(crate) fn title_sync(&mut self) -> bool {
+        let owner = barriers() == Barriers::Owner;
+        if owner {
+            self.owner.sync_point();
+        }
+        owner
+    }
+}
+
+/// The aliasing barriers a list's prelude records for aliased targets.
+#[derive(Default)]
+pub(crate) struct PreludeAliasing {
+    /// (`each`) One naming each texture, first.
+    pub(crate) textures: Vec<Arc<crate::resource::HostTexture>>,
+    /// (`owner`) One with no resources, first.
+    pub(crate) first: bool,
+    /// (`owner`, `=all`) Before each of the prelude's twin copies, by copy.
+    pub(crate) before_copy: Vec<bool>,
+    /// (`owner`, `=all`) One with no resources, last: the list's writes over
+    /// pages the prelude's twin copies used.
+    pub(crate) last: bool,
+}
+
+// Counters of the `owner` mode, since the start.
+static OWNER_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Textures whose write took pages another used with nothing between: a barrier.
+const OS_NEEDED: usize = 0;
+/// With an ExecuteCommandLists boundary between: none.
+const OS_BY_BOUNDARY: usize = 1;
+/// With an aliasing barrier between already: none.
+const OS_BY_BARRIER: usize = 2;
+/// Writes in a list over pages another texture touched in it, past a point already.
+const OS_IN_LIST_COVERED: usize = 3;
+/// ExecuteCommandLists boundaries.
+const OS_BOUNDARIES: usize = 4;
+/// The title's aliasing barriers: naming no "before" resource, naming one,
+/// left out of the host list (they name a resource the host has no texture for).
+const OS_TITLE_ANY: usize = 5;
+const OS_TITLE_NAMED: usize = 6;
+const OS_TITLE_DROPPED: usize = 7;
+/// Preludes with a barrier of ours.
+const OS_PRELUDES: usize = 8;
+
+/// (`owner`) An ExecuteCommandLists call of the title's lists begins on the
+/// queue with the next list submitted.
+pub(crate) fn queue_boundary() {
+    if !on() || barriers() != Barriers::Owner {
+        return;
+    }
+    CLOCK.lock().unwrap_or_else(|e| e.into_inner()).boundary();
+    OWNER_STATS[OS_BOUNDARIES].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The title recorded an aliasing barrier: whether it names no "before"
+/// resource, and whether the host list gets it (counted).
+pub(crate) fn title_aliasing(null_before: bool, kept: bool) {
+    let i = match (kept, null_before) {
+        (false, _) => OS_TITLE_DROPPED,
+        (true, true) => OS_TITLE_ANY,
+        (true, false) => OS_TITLE_NAMED,
+    };
+    OWNER_STATS[i].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A list is submitted: the aliasing barriers its prelude records for
+/// aliased targets. `copies`: (`owner`, `=all`) the twin copies the prelude
+/// makes, in order, as (texture, footprint, the copy's state for it) of each
+/// aliased texture they read or write.
+pub(crate) fn resolve_prelude_for(
+    list: &ListAliases,
+    copies: &[Vec<(u64, AliasFootprint, u32)>],
+) -> PreludeAliasing {
+    match barriers() {
+        Barriers::Each => PreludeAliasing { textures: resolve_prelude(&list.each), ..Default::default() },
+        Barriers::None => PreludeAliasing::default(),
+        Barriers::Owner => {
+            let mut out = PreludeAliasing::default();
+            let owner = &list.owner;
+            if owner.early_writes.is_empty() && owner.spans.is_empty() && copies.iter().all(Vec::is_empty) {
+                return out;
+            }
+            let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let count = |r: &Resolved| {
+                OWNER_STATS[OS_NEEDED].fetch_add(u64::from(r.needed), Ordering::Relaxed);
+                OWNER_STATS[OS_BY_BOUNDARY].fetch_add(u64::from(r.by_boundary), Ordering::Relaxed);
+                OWNER_STATS[OS_BY_BARRIER].fetch_add(u64::from(r.by_barrier), Ordering::Relaxed);
+            };
+            if copies.iter().all(Vec::is_empty) {
+                let r = clock.submit(owner);
+                count(&r);
+                out.first = r.barrier;
+            } else {
+                // Each twin copy as a list of its own, then the list.
+                for touches in copies {
+                    let mut copy = OwnerListTracker::default();
+                    for (serial, fp, state) in touches {
+                        copy.record_touch(*serial, fp, *state);
+                    }
+                    let r = clock.submit(&copy);
+                    count(&r);
+                    out.before_copy.push(r.barrier);
+                }
+                let r = clock.submit(owner);
+                count(&r);
+                out.last = r.barrier;
+            }
+            drop(clock);
+            OWNER_STATS[OS_IN_LIST_COVERED].fetch_add(owner.covered, Ordering::Relaxed);
+            let n = u64::from(out.first) + u64::from(out.last) + out.before_copy.iter().filter(|&&b| b).count() as u64;
+            if n > 0 {
+                STATS[ST_IN_PRELUDE].fetch_add(n, Ordering::Relaxed);
+                OWNER_STATS[OS_PRELUDES].fetch_add(1, Ordering::Relaxed);
+            }
+            out
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By section: its heaps by index (`page / 256`).
@@ -565,6 +1197,7 @@ pub(crate) fn section_gone(section: usize) {
         return;
     }
     OWNERS.lock().unwrap_or_else(|e| e.into_inner()).section_gone(section);
+    CLOCK.lock().unwrap_or_else(|e| e.into_inner()).section_gone(section);
     let removed = STATE.lock().unwrap_or_else(|e| e.into_inner()).sections.remove(&section);
     drop(removed);
 }
@@ -595,11 +1228,16 @@ fn create_heap(device: &ID3D12Device, size: u64) -> Option<ID3D12Heap> {
     Some(heap)
 }
 
-/// The bytes of heap `chunk` of a section of `section_pages` pages: 16 MiB,
-/// less for the last part of the section (or a section smaller than that).
+/// The bytes of heap `chunk` of a section of `section_pages` pages: 16 MiB
+/// (`VICTORY_ALIAS_HEAP_MB`), less for the last part of the section (or a
+/// section smaller than that).
 fn chunk_bytes(chunk: u32, section_pages: u64) -> u64 {
-    let first = u64::from(chunk) * u64::from(CHUNK_TILES);
-    section_pages.saturating_sub(first).clamp(1, u64::from(CHUNK_TILES)) * TILE_BYTES
+    chunk_bytes_with(chunk, section_pages, chunk_tiles())
+}
+
+fn chunk_bytes_with(chunk: u32, section_pages: u64, tiles: u32) -> u64 {
+    let first = u64::from(chunk) * u64::from(tiles);
+    section_pages.saturating_sub(first).clamp(1, u64::from(tiles)) * TILE_BYTES
 }
 
 /// The heaps `pages` of `section` (of `section_pages` pages) lie in, made if
@@ -610,7 +1248,7 @@ fn ensure_chunks(
     section_pages: u64,
     pages: &[u32],
 ) -> Option<HashMap<u32, Arc<HeapChunk>>> {
-    let mut needed: Vec<u32> = pages.iter().map(|&p| p / CHUNK_TILES).collect();
+    let mut needed: Vec<u32> = pages.iter().map(|&p| p / chunk_tiles()).collect();
     needed.sort_unstable();
     needed.dedup();
     let mut out = HashMap::with_capacity(needed.len());
@@ -633,7 +1271,7 @@ fn ensure_chunks(
     let mut created = Vec::with_capacity(missing.len());
     for c in missing {
         let bytes = chunk_bytes(c, section_pages);
-        created.push((c, Arc::new(HeapChunk::counted(create_heap(device, bytes)?, bytes))));
+        created.push((c, Arc::new(HeapChunk::counted(create_heap(device, bytes)?, bytes, false))));
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let sec = st.sections.entry(section).or_default();
@@ -955,11 +1593,21 @@ pub(crate) fn try_create(
     if used.iter().any(|&p| u64::from(p) >= section_pages) {
         return fallback();
     }
+    let aligned = two_mb_aligned(used);
+    if aligned_only() && !aligned {
+        STATS[ST_LEFT_UNALIGNED].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let chunks = ensure_chunks(&host.device, section, section_pages, used)?;
+    let tiles_per_chunk = chunk_tiles();
     let mut targets: Vec<TileTarget> = Vec::with_capacity(total);
     for &p in used {
-        let chunk = chunks.get(&(p / CHUNK_TILES))?;
-        targets.push(TileTarget { heap_key: (p / CHUNK_TILES) as usize, heap: chunk.heap.clone(), tile: p % CHUNK_TILES });
+        let chunk = chunks.get(&(p / tiles_per_chunk))?;
+        targets.push(TileTarget {
+            heap_key: (p / tiles_per_chunk) as usize,
+            heap: chunk.heap.clone(),
+            tile: p % tiles_per_chunk,
+        });
     }
     let overflow = if overflow_needed == 0 {
         Vec::new()
@@ -967,7 +1615,7 @@ pub(crate) fn try_create(
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = u64::from(OVERFLOW_CHUNK_TILES) * TILE_BYTES;
         let taken = st.overflow.take(overflow_needed, || {
-            create_heap(&host.device, bytes).map(|heap| Arc::new(HeapChunk::counted(heap, bytes)))
+            create_heap(&host.device, bytes).map(|heap| Arc::new(HeapChunk::counted(heap, bytes, true)))
         });
         drop(st);
         match taken {
@@ -1058,12 +1706,21 @@ pub(crate) fn try_create(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert((start, number), Watched { end, section, pages: watched_pages, moved: false });
+    if aligned {
+        STATS[ST_ALIGNED].fetch_add(1, Ordering::Relaxed);
+        STATS[ST_ALIGNED_BYTES].fetch_add(nominal, Ordering::Relaxed);
+    } else {
+        STATS[ST_UNALIGNED_BYTES].fetch_add(nominal, Ordering::Relaxed);
+    }
+    let footprint = AliasFootprint::new(section, used);
+    cover(&footprint, true);
     let aliased = Aliased {
-        footprint: AliasFootprint::new(section, used),
+        footprint,
         _chunks: chunks.into_values().chain(overflow.into_iter().map(|(_, chunk, _)| chunk)).collect(),
         overflow: overflow_tiles,
         nominal,
         watched: (start, number),
+        aligned,
     };
     Some((texture, aliased))
 }
@@ -1110,6 +1767,45 @@ pub(crate) fn line() {
         mb(used),
         mb(budget),
         mb(s[ST_CARD_PEAK]),
+    );
+    let o: Vec<u64> = OWNER_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let padding_heaps = s[ST_PADDING_HEAPS];
+    let section_heaps = s[ST_PHYSICAL].saturating_sub(padding_heaps);
+    let covered = s[ST_COVERED] * TILE_BYTES;
+    tracing::info!(
+        "render targets on shared pages, the barriers (VICTORY_ALIAS_BARRIERS={}): of the targets whose first write in a list took pages \
+         another target used last, since the start: {} needed a barrier (in {} preludes), {} had an ExecuteCommandLists boundary between \
+         (none needed), {} had an aliasing barrier between already; in lists {} writes over pages another target touched in the list were \
+         past such a point already; ExecuteCommandLists boundaries counted: {}; the title's own aliasing barriers: {} naming no resource \
+         before, {} naming one, {} left out (naming what the host has no texture for); the memory: the sections' heaps hold {} MB, \
+         {} MB of it under a live aliased target and {} MB under none (heaps of {} MiB, VICTORY_ALIAS_HEAP_MB), the padding heaps \
+         {} MB for {} padding tiles ({} MB); aliased targets on 2 MiB-aligned runs of the title's pages: {} ({} MB), on others {} MB \
+         ({} left out by VICTORY_ALIAS_ALIGNED=1)",
+        match barriers() {
+            Barriers::Each => "each",
+            Barriers::Owner => "owner",
+            Barriers::None => "none",
+        },
+        o[OS_NEEDED],
+        o[OS_PRELUDES],
+        o[OS_BY_BOUNDARY],
+        o[OS_BY_BARRIER],
+        o[OS_IN_LIST_COVERED],
+        o[OS_BOUNDARIES],
+        o[OS_TITLE_ANY],
+        o[OS_TITLE_NAMED],
+        o[OS_TITLE_DROPPED],
+        mb(section_heaps),
+        mb(covered.min(section_heaps)),
+        mb(section_heaps.saturating_sub(covered)),
+        chunk_tiles() / 16,
+        mb(padding_heaps),
+        s[ST_OVERFLOW],
+        mb(s[ST_OVERFLOW] * TILE_BYTES),
+        s[ST_ALIGNED],
+        mb(s[ST_ALIGNED_BYTES]),
+        mb(s[ST_UNALIGNED_BYTES]),
+        s[ST_LEFT_UNALIGNED],
     );
 }
 
@@ -1459,6 +2155,312 @@ mod tests {
                 assert!((page % u64::from(CHUNK_TILES)) * TILE_BYTES < chunk_bytes(chunk, pages));
             }
         }
+        // Heaps of 2 MiB (VICTORY_ALIAS_HEAP_MB=2): the same, by 32 pages.
+        assert_eq!(chunk_bytes_with(0, 320, 32), 2 * MB);
+        assert_eq!(chunk_bytes_with(9, 320, 32), 2 * MB);
+        assert_eq!(chunk_bytes_with(9, 300, 32), 12 * TILE_BYTES);
+        for pages in [1u64, 31, 32, 33, 300] {
+            for page in 0..pages {
+                assert!((page % 32) * TILE_BYTES < chunk_bytes_with((page / 32) as u32, pages, 32));
+            }
+        }
+    }
+
+    #[test]
+    fn the_barrier_heap_and_alignment_switches_take_only_their_values() {
+        assert_eq!(barriers_of(None), Barriers::Each);
+        assert_eq!(barriers_of(Some("each")), Barriers::Each);
+        assert_eq!(barriers_of(Some("1")), Barriers::Each);
+        assert_eq!(barriers_of(Some(" owner ")), Barriers::Owner);
+        assert_eq!(barriers_of(Some("none")), Barriers::None);
+        assert_eq!(chunk_tiles_of(None), 256);
+        assert_eq!(chunk_tiles_of(Some("2")), 32);
+        assert_eq!(chunk_tiles_of(Some("4")), 64);
+        assert_eq!(chunk_tiles_of(Some("16")), 256);
+        assert_eq!(chunk_tiles_of(Some("3")), 256, "only 2, 4, 8 or 16");
+        assert_eq!(chunk_tiles_of(Some("32")), 256);
+        // 2 MiB-aligned runs of the title's pages.
+        let run = |from: u32, n: u32| (from..from + n).collect::<Vec<u32>>();
+        assert!(two_mb_aligned(&run(64, 32)));
+        assert!(two_mb_aligned(&run(64, 40)), "the last run may be shorter");
+        assert!(two_mb_aligned(&[run(32, 32), run(128, 10)].concat()), "runs of 32 may lie apart");
+        assert!(!two_mb_aligned(&run(65, 32)), "not at a multiple of 32");
+        assert!(!two_mb_aligned(&[run(32, 16), run(100, 16)].concat()), "a run broken inside 2 MiB");
+        assert!(!two_mb_aligned(&[]));
+    }
+
+    #[test]
+    fn owner_spans_stay_disjoint_sorted_joined_and_know_who_else_touched() {
+        let mut spans = Vec::new();
+        touch_range(&mut spans, 1, 10, 20, 1, 0);
+        touch_range(&mut spans, 1, 15, 25, 2, 0);
+        touch_range(&mut spans, 0, 0, 5, 3, 0);
+        let t = |section, start, end, serial, epoch, mixed| Touch { section, start, end, serial, epoch, mixed };
+        assert_eq!(spans, vec![t(0, 0, 5, 3, 0, false), t(1, 10, 15, 1, 0, false), t(1, 15, 20, 2, 0, true), t(1, 20, 25, 2, 0, false)]);
+        // After a point, a touch is no longer mixed with what came before.
+        touch_range(&mut spans, 1, 12, 18, 1, 1);
+        assert_eq!(
+            spans,
+            vec![
+                t(0, 0, 5, 3, 0, false),
+                t(1, 10, 12, 1, 0, false),
+                t(1, 12, 18, 1, 1, false),
+                t(1, 18, 20, 2, 0, true),
+                t(1, 20, 25, 2, 0, false)
+            ]
+        );
+        // The same texture again at the same point: joined, still not mixed.
+        touch_range(&mut spans, 1, 18, 20, 1, 1);
+        assert_eq!(spans[2], t(1, 12, 20, 1, 1, false));
+        // A gap filled between two spans, and an empty range.
+        touch_range(&mut spans, 1, 5, 30, 4, 1);
+        assert_eq!(
+            spans,
+            vec![
+                t(0, 0, 5, 3, 0, false),
+                t(1, 5, 12, 4, 1, false),
+                t(1, 12, 20, 4, 1, true),
+                t(1, 20, 30, 4, 1, false)
+            ]
+        );
+        touch_range(&mut spans, 1, 7, 7, 9, 1);
+        assert_eq!(spans.len(), 4, "an empty range changes nothing");
+    }
+
+    /// The `owner` rules, case by case: lists `(texture, state)` touches,
+    /// submitted with or without an ExecuteCommandLists boundary first.
+    #[test]
+    fn owner_barriers_only_where_nothing_between_already_waits() {
+        let fa = AliasFootprint::new(1, &[0, 1, 2, 3]);
+        let fb = AliasFootprint::new(1, &[2, 3, 4, 5]);
+        let fc = AliasFootprint::new(1, &[0, 1]);
+        let list = |touches: &[(u64, &AliasFootprint, u32)]| {
+            let mut l = OwnerListTracker::default();
+            let now: Vec<bool> = touches.iter().map(|&(s, fp, st)| l.record_touch(s, fp, st)).collect();
+            (l, now)
+        };
+        // A then B over shared pages in one call: a barrier before B's list.
+        let mut clock = PageClock::default();
+        clock.boundary();
+        assert!(!clock.submit(&list(&[(1, &fa, RTV), (1, &fa, SRV)]).0).barrier);
+        let r = clock.submit(&list(&[(2, &fb, RTV)]).0);
+        assert_eq!((r.barrier, r.needed), (true, 1));
+        // And A again right after: B's use has no point since: a barrier.
+        assert!(clock.submit(&list(&[(1, &fa, UAV)]).0).barrier);
+        // With a boundary between: none, counted as such (B over A's 2 and 3,
+        // then C over A's 0 and 1, all A's uses before the boundary).
+        clock.boundary();
+        let r = clock.submit(&list(&[(2, &fb, RTV)]).0);
+        assert_eq!((r.barrier, r.by_boundary), (false, 1));
+        let r = clock.submit(&list(&[(3, &fc, RTV)]).0);
+        assert_eq!((r.barrier, r.by_boundary), (false, 1));
+        // A over B's and C's pages in the same call: a barrier; then D over
+        // B's 4 and 5 in the same call: none, B's use lies before A's barrier.
+        assert!(clock.submit(&list(&[(1, &fa, RTV)]).0).barrier);
+        let r = clock.submit(&list(&[(4, &AliasFootprint::new(1, &[4, 5]), RTV)]).0);
+        assert_eq!((r.barrier, r.by_barrier), (false, 1));
+        // The title's aliasing barrier before the write: none.
+        let mut l = OwnerListTracker::default();
+        l.sync_point();
+        assert!(!l.record_touch(1, &fa, RTV));
+        assert!(!clock.submit(&l).barrier);
+        // Reads never ask for one, nor writes by the texture that used the pages last.
+        assert!(!clock.submit(&list(&[(1, &fa, SRV), (1, &fa, RTV), (1, &fa, SRV)]).0).barrier);
+        // In a list: A, then B over A's pages: a barrier right there; C after
+        // it over A's other pages: none (A's touch lies before it).
+        let (l, now) = list(&[(1, &fa, RTV), (2, &fb, RTV), (3, &fc, RTV)]);
+        assert_eq!(now, vec![false, true, false]);
+        assert_eq!(l.covered, 1);
+        // Two textures read the same pages in one call, then one writes them: a barrier.
+        let mut clock = PageClock::default();
+        clock.boundary();
+        assert!(!clock.submit(&list(&[(1, &fa, SRV)]).0).barrier);
+        assert!(!clock.submit(&list(&[(3, &fc, SRV)]).0).barrier);
+        assert!(clock.submit(&list(&[(1, &fa, RTV)]).0).barrier, "C's read of pages 0 and 1 has nothing since");
+        // A section let go of is forgotten.
+        clock.section_gone(1);
+        assert!(!clock.submit(&list(&[(2, &fb, RTV)]).0).barrier);
+    }
+
+    /// One list's work as the title records it, for the model test.
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        Touch { texture: usize, write: bool },
+        /// An aliasing barrier of the title's naming no "before" resource.
+        TitleWait,
+    }
+
+    /// The queue in order, for the safety checks.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Q {
+        Boundary,
+        Ours,
+        TitleWait,
+        Touch { texture: usize, write: bool },
+    }
+
+    /// `owner` against a model kept page by page, over random work (not only
+    /// a title's), and the queue it makes checked on its own:
+    /// - every decision, in a list and at a submission, is the model's
+    ///   (in a list: the textures that touched each page since the list's
+    ///   last point; on the queue: those since the queue's last point);
+    /// - safety: between any texture's use of a page and another texture's
+    ///   later write of it, the queue holds a point that waits for everything
+    ///   before (a boundary, a barrier of ours, the title's): every handoff
+    ///   has one;
+    /// - nothing spare: every barrier of ours is the only such point between
+    ///   some use and a later write by another texture of the same page, so
+    ///   no handoff gets a barrier where one already lay, nor two of ours.
+    #[test]
+    fn owner_decides_as_a_page_by_page_model_and_every_handoff_has_one_wait() {
+        let mut rng = Rng(0x51_7cc1_b727_220a);
+        let page_index = |s: usize, p: u32| s * PAGES as usize + p as usize;
+        let mut barriers_seen = [0usize; 2];
+        for round in 0..400 {
+            let textures: Vec<AliasFootprint> = (0..5).map(|_| random_footprint(&mut rng)).collect();
+            let pages_by: Vec<Vec<usize>> = textures.iter().map(|fp| pages_of(fp).map(|(s, p)| page_index(s, p)).collect()).collect();
+            // Title-like rounds read only what the texture wrote last.
+            let title_like = round % 2 == 0;
+            let mut written = vec![0usize; SECTIONS * PAGES as usize];
+            // The lists, recorded.
+            let mut lists: Vec<(OwnerListTracker, Vec<Ev>, Vec<bool>, Vec<usize>)> = Vec::new();
+            for _ in 0..6 {
+                let mut tracker = OwnerListTracker::default();
+                let mut events = Vec::new();
+                let mut ours = Vec::new();
+                // The model of the list: who touched each page since its last point.
+                let mut since: Vec<Vec<usize>> = vec![Vec::new(); SECTIONS * PAGES as usize];
+                let mut early: Vec<usize> = Vec::new();
+                let mut points = 0;
+                for _ in 0..(3 + rng.below(9)) {
+                    if rng.below(10) == 0 {
+                        events.push(Ev::TitleWait);
+                        tracker.sync_point();
+                        since.iter_mut().for_each(Vec::clear);
+                        points += 1;
+                        ours.push(false);
+                        continue;
+                    }
+                    let texture = rng.below(textures.len() as u64) as usize;
+                    let may_read = !title_like || pages_by[texture].iter().all(|&p| written[p] == texture + 1);
+                    let write = !may_read || rng.below(2) == 0;
+                    let state = if write { [RTV, UAV, DEPTH_WRITE, COPY_DEST][rng.below(4) as usize] } else { [SRV, COPY_SRC][rng.below(2) as usize] };
+                    let expect = write && pages_by[texture].iter().any(|&p| since[p].iter().any(|&t| t != texture));
+                    if expect {
+                        since.iter_mut().for_each(Vec::clear);
+                        points += 1;
+                    }
+                    if write && points == 0 && !early.contains(&texture) {
+                        early.push(texture);
+                    }
+                    for &p in &pages_by[texture] {
+                        if !since[p].contains(&texture) {
+                            since[p].push(texture);
+                        }
+                        if write {
+                            written[p] = texture + 1;
+                        }
+                    }
+                    let got = tracker.record_touch(texture as u64 + 1, &textures[texture], state);
+                    assert_eq!(got, expect, "round {round}: a barrier in the list, or none, against the model");
+                    events.push(Ev::Touch { texture, write });
+                    ours.push(got);
+                }
+                let mut tracker_early: Vec<usize> = tracker.early_writes.iter().map(|w| w.0 as usize - 1).collect();
+                tracker_early.sort_unstable();
+                early.sort_unstable();
+                assert_eq!(tracker_early, early, "round {round}: the writes before the list's first point");
+                lists.push((tracker, events, ours, early));
+            }
+            // Submitted in order, some more than once, with or without a boundary first.
+            let mut clock = PageClock::default();
+            let mut queue: Vec<Q> = Vec::new();
+            let mut since: Vec<Vec<usize>> = vec![Vec::new(); SECTIONS * PAGES as usize];
+            for _ in 0..12 {
+                let (tracker, events, ours, early) = &lists[rng.below(lists.len() as u64) as usize];
+                if queue.is_empty() || rng.below(3) == 0 {
+                    clock.boundary();
+                    queue.push(Q::Boundary);
+                    since.iter_mut().for_each(Vec::clear);
+                }
+                let expect = early.iter().any(|&t| pages_by[t].iter().any(|&p| since[p].iter().any(|&o| o != t)));
+                let got = clock.submit(tracker);
+                assert_eq!(got.barrier, expect, "round {round}: a barrier before the list, or none, against the model");
+                if got.barrier {
+                    queue.push(Q::Ours);
+                    since.iter_mut().for_each(Vec::clear);
+                    barriers_seen[0] += 1;
+                }
+                for (ev, &our) in events.iter().zip(ours) {
+                    if our {
+                        queue.push(Q::Ours);
+                        since.iter_mut().for_each(Vec::clear);
+                        barriers_seen[1] += 1;
+                    }
+                    match *ev {
+                        Ev::TitleWait => {
+                            queue.push(Q::TitleWait);
+                            since.iter_mut().for_each(Vec::clear);
+                        }
+                        Ev::Touch { texture, write } => {
+                            queue.push(Q::Touch { texture, write });
+                            for &p in &pages_by[texture] {
+                                if !since[p].contains(&texture) {
+                                    since[p].push(texture);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // The queue on its own.
+            let waits = |q: &Q| matches!(q, Q::Boundary | Q::Ours | Q::TitleWait);
+            let shares = |a: usize, b: usize| pages_by[a].iter().any(|p| pages_by[b].contains(p));
+            for (k, w) in queue.iter().enumerate() {
+                let Q::Touch { texture: x, write: true } = *w else { continue };
+                for (j, a) in queue[..k].iter().enumerate() {
+                    let Q::Touch { texture: y, .. } = *a else { continue };
+                    if y != x && shares(x, y) {
+                        assert!(
+                            queue[j + 1..k].iter().any(waits),
+                            "round {round}: texture {x} writes at {k} over pages texture {y} used at {j} with nothing between"
+                        );
+                    }
+                }
+            }
+            for (b, q) in queue.iter().enumerate() {
+                if *q != Q::Ours {
+                    continue;
+                }
+                let needed = queue[b + 1..].iter().enumerate().any(|(dk, w)| {
+                    let k = b + 1 + dk;
+                    let Q::Touch { texture: x, write: true } = *w else { return false };
+                    // No other point between b and the write...
+                    if queue[b + 1..k].iter().any(waits) {
+                        return false;
+                    }
+                    // ...and a use by another texture with no point between it and b.
+                    queue[..b].iter().enumerate().rev().take_while(|(_, q)| !waits(q)).any(|(_, a)| {
+                        matches!(*a, Q::Touch { texture: y, .. } if y != x && shares(x, y))
+                    })
+                });
+                assert!(needed, "round {round}: a barrier of ours at {b} that no handoff needed");
+            }
+        }
+        assert!(barriers_seen[0] > 100 && barriers_seen[1] > 100, "the rounds exercised both kinds: {barriers_seen:?}");
+    }
+
+    #[test]
+    fn the_cover_counts_pages_under_live_textures_once() {
+        let mut cover = Cover::default();
+        let a = AliasFootprint::new(2, &[0, 1, 2, 3]);
+        let b = AliasFootprint::new(2, &[2, 3, 4]);
+        assert_eq!(cover.add(&a, true), 4);
+        assert_eq!(cover.add(&b, true), 1, "pages 2 and 3 were under a already");
+        assert_eq!(cover.add(&a, false), -2, "pages 2 and 3 stay under b");
+        assert_eq!(cover.add(&b, false), -3);
+        assert!(cover.sections.is_empty(), "a section with no texture is forgotten");
+        assert_eq!(cover.add(&b, false), 0, "a texture let go twice changes nothing");
     }
 
     #[test]
@@ -1788,6 +2790,25 @@ mod tests {
             });
             assert_px(read_pixel(0), [191, 64, 128, 255], "list 5 RT B read before handoff");
             assert_px(read_pixel(256 * 64), [26, 230, 51, 255], "list 5 RT A write after handoff");
+            // (`VICTORY_ALIAS_BARRIERS=owner`) A handoff with one barrier that
+            // names no resource; then one with none, in an ExecuteCommandLists
+            // call of its own (each `run` is one).
+            let (rt, src) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            run(&|cmd| {
+                cmd.ResourceBarrier(&[any_aliasing_barrier()]);
+                cmd.ResourceBarrier(&[trans(&rt_b, src, rt)]);
+                cmd.ClearRenderTargetView(rtv_b, &[0.5, 0.5, 0.25, 1.0], None);
+                cmd.ResourceBarrier(&[trans(&rt_b, rt, src)]);
+                copy_rt(cmd, &rt_b, 0);
+            });
+            assert_px(read_pixel(0), [128, 128, 64, 255], "list 6 RT B after a barrier naming no resource");
+            run(&|cmd| {
+                cmd.ResourceBarrier(&[trans(&rt_a, src, rt)]);
+                cmd.ClearRenderTargetView(rtv_a, &[0.0, 1.0, 0.5, 1.0], None);
+                cmd.ResourceBarrier(&[trans(&rt_a, rt, src)]);
+                copy_rt(cmd, &rt_a, 0);
+            });
+            assert_px(read_pixel(0), [0, 255, 128, 255], "list 7 RT A after an ExecuteCommandLists boundary, no barrier");
             let _ = CloseHandle(event);
             eprintln!(
                 "aliased targets on the card: ran (heap tier {}, tiled resources tier {})",
