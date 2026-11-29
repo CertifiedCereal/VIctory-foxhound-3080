@@ -3241,8 +3241,21 @@ impl State {
             bake_list.close();
             gpu.execute_sync_internal(bake_list);
             bake_list.reset();
-        } else if !sync.publish.is_empty() {
-            crate::host::settle_for_fence();
+        } else {
+            if !sync.publish.is_empty() {
+                crate::host::settle_for_fence();
+            }
+            // Reset even with nothing recorded (it was never sent, so nothing
+            // of it runs): the list notes a texture's first use before its
+            // staging buffer is made, and a staging buffer refused under memory
+            // pressure (the pass then leaves the slot due) left that note
+            // behind. The next pass on this list then took the texture as
+            // uploaded already, recorded nothing for it, and published its
+            // slot over a host copy that was never filled: a black texture
+            // until the title wrote it again. (Found reviewing the drain
+            // thread, research\fps30\drain-async-review.md item 1, 2026-11-29.)
+            bake_list.close();
+            bake_list.reset();
         }
         for (index, handle, key) in sync.publish {
             let _ = host.publish_uploaded_slot(index, handle, key);
