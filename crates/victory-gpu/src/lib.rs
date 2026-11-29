@@ -88,6 +88,8 @@ mod memline;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod bvh_skip;
+#[cfg(windows)]
 mod memtel;
 #[cfg(windows)]
 mod shadow;

@@ -98,6 +98,8 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_KEEP_PAGES=1` | a packed structure that replaces another at the same address keeps its arena pages, so the card's directory names where the new one is unpacked (`Memory::replaced`, trustno1 #1878; off by default) |
 | `VICTORY_BVH_SIZE_COPY=1` | the title's copies of at most 64 bytes out of the builder's size slots are done when their list has run, from title memory, instead of at submission (`host/place.rs` `late_size_copy`, trustno1 #1161; off by default) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
+| `VICTORY_BVH_SKIP_SAME=1` | the builder's copy before a refit (`CopyForBVHUpdate`, `c42a31951201f9a0`) of a structure onto itself (source and destination views at one address, constant 1 unset: it stores back the bytes it reads) is not recorded; exact (`crate::bvh_skip`; Xeltax/VIcky 7f78f84; off by default). Its line every 5 s: copies asked, left out, recorded by kind, and where their destinations' first pages are |
+| `VICTORY_BVH_CENSUS=1` | every 5 s, what the title asks of the batched build: top- and bottom-level builds and updates a frame, updates in place or from another structure, asked with the same descs again, triangles, the largest update, where the updates' destinations are (card or PC memory, with `VICTORY_ARENA_BUDGET=1`); and the copies' line without leaving any out (`crate::dxr` census; off by default) |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
