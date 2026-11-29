@@ -10219,6 +10219,7 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            crate::descriptor::title_slots_line();
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] =

@@ -683,6 +683,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Tables without constant buffers this list bound that a smaller cap on
+    /// the title's view slots would make afresh, by address: each counted
+    /// once a list (`crate::descriptor::host::HostHeap::title_table`).
+    title_tables: std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -727,6 +731,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
+        self.title_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -5004,14 +5009,22 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+            let mut needs_snapshot = group.has_cbv;
+            if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                && let Some(heap) = self.heap_of(table)
+                && let Some(host) = heap.host()
+            {
+                needs_snapshot = needs_snapshot || group.needs_snapshot(heap, host.count(), table);
+                // Where the title's tables lie, against the slots the host
+                // keeps (the title view slots line).
+                if !heap.samplers()
+                    && let Some(first) = heap.index(table)
+                {
+                    let last = first.saturating_add(group.max_dword / 8);
+                    let title_tables = &mut self.title_tables;
+                    host.title_table(first, last, group.has_cbv, || title_tables.insert(table));
+                }
+            }
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -5146,6 +5159,34 @@ impl State {
             if let Some(title) = title_first {
                 for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
                     host.slot_tabled(title + k);
+                }
+            }
+            // For the title view slots line: what took these dynamic slots,
+            // how many lie before the first entry the shader names, and (of a
+            // table that reaches past the slots the host keeps) which title
+            // slots it read.
+            let lead = group
+                .by_descriptor
+                .first()
+                .map(|&(k, _)| k)
+                .into_iter()
+                .chain(selected.first().copied())
+                .min()
+                .unwrap_or(0);
+            let base = heap.index(table);
+            host.title_fresh(base, n, group.has_cbv, lead);
+            if title_first.is_none()
+                && let Some(base) = base
+            {
+                let frame = crate::frame::current();
+                if n <= 64 {
+                    for k in 0..n {
+                        host.title_tabled(base.saturating_add(k), frame);
+                    }
+                } else {
+                    for k in group.by_descriptor.iter().map(|&(k, _)| k).chain(selected.iter().copied()).filter(|&k| k < n) {
+                        host.title_tabled(base.saturating_add(k), frame);
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();

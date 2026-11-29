@@ -286,6 +286,11 @@ impl Ages<'_> {
         self.fresh && self.idle_ms(slot) >= ms
     }
 
+    /// Whether a shader read a texture from `slot` since the stamps began.
+    pub(crate) fn ever(&self, slot: u32) -> bool {
+        self.seen.get(slot as usize).is_some_and(|&seen| seen != 0)
+    }
+
     /// Whether the rounds are current.
     pub(crate) fn fresh(&self) -> bool {
         self.fresh

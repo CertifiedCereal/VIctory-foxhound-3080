@@ -248,6 +248,9 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// What the title does with its high slots and those past `count`
+    /// (view heaps larger than [`MIN_TITLE_VIEW_SLOTS`]).
+    title_use: Option<TitleUse>,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -2104,6 +2107,327 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// The fewest title slots `VICTORY_TITLE_VIEW_SLOTS` lets a capped host view
+/// heap keep, and where [`TitleUse`] begins to look at what the title does
+/// with its slots.
+pub(crate) const MIN_TITLE_VIEW_SLOTS: u32 = 600_000;
+
+/// Caps below the default one that [`TitleUse`] weighs: the tables without
+/// constant buffers each would make afresh, the views written at or past it
+/// that no table read.
+pub(crate) const TITLE_CAPS: [u32; 3] = [600_000, 650_000, 700_000];
+
+/// Frames a view written in a high title slot may wait for the table that
+/// reads it before [`TitleUse`] counts it as read by no table (the title's
+/// own tables are written a frame or two before their draws).
+const UNTABLED_FRAMES: u32 = 8;
+
+/// `VICTORY_TITLE_VIEW_SLOTS=<n>`: how many of the title's slots a capped host
+/// view heap keeps (NVIDIA: 1,000,000 views, of a title heap of 1,245,184);
+/// the rest up to the null slot are dynamic slots ([`split_view_heap`]). Not
+/// set: what [`dynamic_slots`] leaves, as before.
+fn title_view_slots() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_TITLE_VIEW_SLOTS").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// How a host view heap whose null slot is `null` (0: none, the heap is made
+/// as large as asked) splits between a title heap of `count` slots and the
+/// `extra` dynamic slots [`dynamic_slots`] asks for: the title slots the host
+/// keeps and the dynamic slots. A heap that holds both holds both. A capped
+/// one keeps what `extra` leaves of the title's slots, or with `keep`
+/// (`VICTORY_TITLE_VIEW_SLOTS`) that many, no fewer than
+/// [`MIN_TITLE_VIEW_SLOTS`] and no more than it would keep without, and the
+/// dynamic slots are the rest up to the null slot. A title slot at or past the
+/// slots kept has no host slot: a table that reaches it is made afresh in
+/// dynamic slots (`draw.rs` `needs_snapshot`), and a shader that picks it by an
+/// index it computes reads a dynamic slot, or past them the null slot.
+pub(crate) fn split_view_heap(count: u32, null: u32, extra: u32, keep: Option<u32>) -> (u32, u32) {
+    if null == 0 || count.saturating_add(extra) <= null {
+        return (count, extra);
+    }
+    let fitted = null.saturating_sub(extra);
+    let Some(keep) = keep else {
+        return (fitted, extra);
+    };
+    let kept = keep.max(MIN_TITLE_VIEW_SLOTS).min(fitted);
+    (kept, null - kept)
+}
+
+/// A hash of the title's descriptor record `record` (32 bytes of views): 0
+/// for a record of zeros, as [`TitleUse::seen`] starts.
+fn record_hash(record: &[u8]) -> u64 {
+    let word = |n: usize| {
+        record
+            .get(8 * n..8 * n + 8)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    };
+    let (a, b) = (word(0) ^ word(1).rotate_left(23), word(2) ^ word(3).rotate_left(41));
+    a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(29)
+}
+
+/// Whether the record `record` is one of a view of ours (its tag).
+fn record_is_view(record: &[u8]) -> bool {
+    record.get(..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) == Some(super::VIEW_TAG)
+}
+
+/// [`TitleUse::counts`]: since the last line.
+mod title_count {
+    /// Views written at or past the title slots the host keeps.
+    pub(super) const PAST_WRITES: usize = 0;
+    /// Of them, below the slots it keeps without `VICTORY_TITLE_VIEW_SLOTS`.
+    pub(super) const PAST_WRITES_FITTED: usize = 1;
+    /// Tables made afresh that reach at or past the slots kept.
+    pub(super) const PAST_TABLES: usize = 2;
+    /// Of them, reaching no further than below the slots kept without the switch.
+    pub(super) const PAST_TABLES_FITTED: usize = 3;
+    /// Tables made afresh, and their dynamic slots: with constant buffers;
+    /// without (made afresh only because they reach past the slots kept).
+    pub(super) const FRESH_CBV: usize = 4;
+    pub(super) const FRESH_CBV_SLOTS: usize = 5;
+    pub(super) const FRESH_PAST: usize = 6;
+    pub(super) const FRESH_PAST_SLOTS: usize = 7;
+    /// Dynamic slots of tables made afresh before the first entry a shader
+    /// names.
+    pub(super) const FRESH_LEAD: usize = 8;
+    /// Per [`super::TITLE_CAPS`]: tables without constant buffers a list
+    /// binds that reach at or past that cap and below the slots kept, then
+    /// their slots.
+    pub(super) const WOULD: usize = 9;
+    pub(super) const WOULD_SLOTS: usize = 12;
+    pub(super) const COUNT: usize = 15;
+}
+
+/// What the title does with the high slots of its view heap (from
+/// [`MIN_TITLE_VIEW_SLOTS`] on) and with the slots the host heap has none
+/// for, against the cap the host heap has: always on, for
+/// [`HostHeap::title_slots_line`]. A view written at or past the slots kept is
+/// one a shader that picks it by an index it computes does not find; a table
+/// reaching past them is made afresh in dynamic slots.
+struct TitleUse {
+    /// The title heap's slots.
+    title: u32,
+    /// The title slots the host keeps without `VICTORY_TITLE_VIEW_SLOTS`.
+    fitted: u32,
+    /// The highest title slot written with a view, and the highest a draw's
+    /// table reaches; each plus one (0: none).
+    highest: [std::sync::atomic::AtomicU32; 2],
+    /// Per title slot from [`MIN_TITLE_VIEW_SLOTS`] on: the frame (plus one;
+    /// 0: never) it was last written with a view, and the frame (plus one) a
+    /// draw last read it through a table or made a table it lies in.
+    written: Box<[std::sync::atomic::AtomicU32]>,
+    tabled: Box<[std::sync::atomic::AtomicU32]>,
+    /// Per title slot past the slots kept: [`record_hash`] of the record last
+    /// seen there, for records the title copies as bytes (`super::sync_heaps`
+    /// finds pages; this says which of their records are new).
+    seen: Box<[std::sync::atomic::AtomicU64]>,
+    /// Since the last line, by [`title_count`].
+    counts: [std::sync::atomic::AtomicU64; title_count::COUNT],
+    /// Since the start: views written and tables made afresh at or past the
+    /// slots kept.
+    totals: [std::sync::atomic::AtomicU64; 2],
+    /// The frame of the last line.
+    line_frame: std::sync::atomic::AtomicU64,
+    /// When each kind of warning (a write, a table) was last given
+    /// ([`crate::host::now_ms`] plus one; 0: never), with the switch.
+    warned_ms: [std::sync::atomic::AtomicU64; 2],
+}
+
+impl TitleUse {
+    /// For a title heap of `title` slots of which the host keeps `kept`
+    /// (`fitted` without the switch); `None` for a heap no larger than
+    /// [`MIN_TITLE_VIEW_SLOTS`].
+    fn new(title: u32, kept: u32, fitted: u32) -> Option<Self> {
+        let high = title.checked_sub(MIN_TITLE_VIEW_SLOTS).filter(|&n| n > 0)?;
+        let zeros32 = |n: u32| (0..n).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+        Some(TitleUse {
+            title,
+            fitted,
+            highest: [const { std::sync::atomic::AtomicU32::new(0) }; 2],
+            written: zeros32(high),
+            tabled: zeros32(high),
+            seen: (0..title.saturating_sub(kept)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            counts: [const { std::sync::atomic::AtomicU64::new(0) }; title_count::COUNT],
+            totals: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            line_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            warned_ms: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        })
+    }
+
+    fn add(&self, which: usize, n: u64) {
+        self.counts[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Notes `index + 1` as highest `which` (0: written, 1: referenced) if it
+    /// is.
+    fn highest(&self, which: usize, index: u32) {
+        let at = &self.highest[which];
+        let plus = index.saturating_add(1);
+        if at.load(std::sync::atomic::Ordering::Relaxed) < plus {
+            at.fetch_max(plus, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Stamps title slot `index` (if it is a high one) in `stamps` with
+    /// `stamp`.
+    fn stamp(stamps: &[std::sync::atomic::AtomicU32], index: u32, stamp: u32) {
+        if let Some(at) = index.checked_sub(MIN_TITLE_VIEW_SLOTS).and_then(|i| stamps.get(i as usize))
+            && at.load(std::sync::atomic::Ordering::Relaxed) != stamp
+        {
+            at.store(stamp, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The record `record` of title slot `index` was written by a call, in
+    /// the frame stamped `stamp`; `kept`: the title slots the host keeps.
+    /// Whether it is a new view at or past them.
+    fn write(&self, kept: u32, index: u32, record: &[u8], stamp: u32) -> bool {
+        let view = record_is_view(record);
+        if index >= kept {
+            // (Noted as seen: the pass over records copied as bytes finds its
+            // page written, and must not count it again.)
+            let h = record_hash(record);
+            if self
+                .seen
+                .get((index - kept) as usize)
+                .is_some_and(|seen| seen.swap(h, std::sync::atomic::Ordering::Relaxed) == h)
+            {
+                return false;
+            }
+        }
+        if view {
+            self.highest(0, index);
+            TitleUse::stamp(&self.written, index, stamp);
+        }
+        view && index >= kept
+    }
+
+    /// Of records the title copied as bytes, `bytes` (whole records of `step`
+    /// bytes, the first of title slot `first`), in the frame stamped `stamp`:
+    /// those at or past `kept`, compared with what was last seen there. The
+    /// first slot of the new views among them, how many, and how many of
+    /// them lie below [`TitleUse::fitted`].
+    fn records_past(&self, kept: u32, first: u32, bytes: &[u8], step: usize, stamp: u32) -> Option<(u32, u64, u64)> {
+        if step == 0 {
+            return None;
+        }
+        let (mut new, mut fitted, mut at) = (0u64, 0u64, None);
+        for (k, record) in bytes.chunks_exact(step).enumerate() {
+            let index = first.saturating_add(k as u32);
+            let Some(seen) = index.checked_sub(kept).and_then(|i| self.seen.get(i as usize)) else {
+                continue;
+            };
+            let h = record_hash(record);
+            if seen.load(std::sync::atomic::Ordering::Relaxed) == h {
+                continue;
+            }
+            seen.store(h, std::sync::atomic::Ordering::Relaxed);
+            if !record_is_view(record) {
+                continue;
+            }
+            new += 1;
+            fitted += u64::from(index < self.fitted);
+            at.get_or_insert(index);
+            self.highest(0, index);
+            TitleUse::stamp(&self.written, index, stamp);
+        }
+        at.map(|at| (at, new, fitted))
+    }
+
+    /// A draw binds a table of title slots `first` to `last` ([`HostHeap::title_table`]);
+    /// `kept`: the title slots the host keeps.
+    fn table(&self, kept: u32, first: u32, last: u32, cbv: bool, new_in_list: impl FnOnce() -> bool) {
+        self.highest(1, last);
+        if cbv || last >= kept || last < TITLE_CAPS[0] || !new_in_list() {
+            return;
+        }
+        let slots = u64::from(last.saturating_sub(first)) + 1;
+        for (i, &cap) in TITLE_CAPS.iter().enumerate() {
+            if last >= cap {
+                self.add(title_count::WOULD + i, 1);
+                self.add(title_count::WOULD_SLOTS + i, slots);
+            }
+        }
+    }
+
+    /// A table was made afresh ([`HostHeap::title_fresh`]); `kept`: the title
+    /// slots the host keeps. Of one that reaches at or past them, the last
+    /// slot it reaches and how many such tables there were since the start.
+    fn fresh(&self, kept: u32, first: Option<u32>, n: u32, cbv: bool, lead: u32) -> Option<(u32, u64)> {
+        use title_count::*;
+        let (tables, slots) = if cbv { (FRESH_CBV, FRESH_CBV_SLOTS) } else { (FRESH_PAST, FRESH_PAST_SLOTS) };
+        self.add(tables, 1);
+        self.add(slots, u64::from(n));
+        self.add(FRESH_LEAD, u64::from(lead.min(n)));
+        let last = first?.saturating_add(n.saturating_sub(1));
+        self.highest(1, last);
+        if last < kept {
+            return None;
+        }
+        self.add(PAST_TABLES, 1);
+        self.add(PAST_TABLES_FITTED, u64::from(last < self.fitted));
+        Some((last, self.totals[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1))
+    }
+
+    /// Whether to give warning `which` now: at most one each 5 seconds.
+    fn warn_due(&self, which: usize) -> bool {
+        let now = crate::host::now_ms() + 1;
+        let last = self.warned_ms[which].load(std::sync::atomic::Ordering::Relaxed);
+        (last == 0 || now >= last + 5000)
+            && self.warned_ms[which]
+                .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                .is_ok()
+    }
+}
+
+/// `frame` as the stamps of [`TitleUse`] hold it.
+fn title_stamp(frame: u64) -> u32 {
+    (frame as u32).wrapping_add(1).max(1)
+}
+
+/// What [`untabled_views`] found: views at or past each of [`TITLE_CAPS`]
+/// and at or past the slots kept, and the highest slot of them plus one (0:
+/// none).
+#[derive(Debug, Default, PartialEq)]
+struct Untabled {
+    counts: [u64; 4],
+    highest: u32,
+}
+
+/// Of the high title slots (from [`MIN_TITLE_VIEW_SLOTS`] on, by the stamps
+/// `written` and `tabled` of [`TitleUse`], below `highest` the highest written
+/// plus one): those last written with a view at least [`UNTABLED_FRAMES`]
+/// frames before `now` that no table read in or after the frame of that write.
+/// A shader may pick such a view by an index it computes (or nothing reads
+/// it); `kept`: the title slots the host keeps.
+fn untabled_views(
+    written: &[std::sync::atomic::AtomicU32],
+    tabled: &[std::sync::atomic::AtomicU32],
+    highest: u32,
+    kept: u32,
+    now: u32,
+) -> Untabled {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut found = Untabled::default();
+    let end = (highest.saturating_sub(MIN_TITLE_VIEW_SLOTS) as usize).min(written.len());
+    for (i, w) in written[..end].iter().enumerate() {
+        let w = w.load(Relaxed);
+        if w == 0 || now.saturating_sub(w) < UNTABLED_FRAMES {
+            continue;
+        }
+        if tabled.get(i).is_some_and(|t| t.load(Relaxed) >= w) {
+            continue;
+        }
+        let index = MIN_TITLE_VIEW_SLOTS + i as u32;
+        for (n, cap) in found.counts.iter_mut().zip([TITLE_CAPS[0], TITLE_CAPS[1], TITLE_CAPS[2], kept]) {
+            *n += u64::from(index >= cap);
+        }
+        found.highest = index + 1;
+    }
+    found
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2136,7 +2460,35 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        let asked = if sampler { 0 } else { dynamic_slots(count, null) };
+        // The title slots kept and the dynamic slots, without the switch and
+        // with it.
+        let title = count;
+        let (fitted, _) = split_view_heap(count, null, asked, None);
+        let (kept, extra) = if sampler { (count, 0) } else { split_view_heap(count, null, asked, title_view_slots()) };
+        // (Said of capped heaps only: the title makes small view heaps too.)
+        if !sampler
+            && fitted < title
+            && let Some(n) = title_view_slots()
+        {
+            if kept != fitted {
+                tracing::info!(
+                    title,
+                    kept,
+                    dynamic = extra,
+                    without = fitted,
+                    "VICTORY_TITLE_VIEW_SLOTS={n}: the host view heap keeps {kept} of the title's {title} slots, then {extra} dynamic slots \
+                     to its null slot {null} ({fitted} and {asked} without it); a title slot at or past {kept} has no host slot (title view slots line)"
+                );
+            } else {
+                tracing::warn!(
+                    title,
+                    kept,
+                    "VICTORY_TITLE_VIEW_SLOTS={n} changes nothing: it is not below the {fitted} title slots the host view heap keeps anyway \
+                     (and it is taken as {MIN_TITLE_VIEW_SLOTS} at least)"
+                );
+            }
+        }
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -2147,16 +2499,14 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
-                count
-            } else {
+            if kept < count {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
-                // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
-            };
+                // them needs remapping. A shader reads a dynamic slot there, or past those the
+                // null slot (`split_view_heap`).
+                tracing::warn!(count, kept, dynamic = extra, "host view heap capped at {size}; views past it read a null slot");
+            }
             match make(size) {
-                Ok(heap) => (heap, fitted, size),
+                Ok(heap) => (heap, kept, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, size, "no host view heap");
                     return None;
@@ -2240,6 +2590,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            title_use: if sampler { None } else { TitleUse::new(title, count, fitted) },
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2452,6 +2803,210 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The title wrote the record of title slot `index`, at `handle`, by a
+    /// call (a view made there, descriptors copied there): for [`TitleUse`].
+    pub(crate) fn title_write(&self, index: u32, handle: u64) {
+        let Some(u) = &self.title_use else {
+            return;
+        };
+        // SAFETY: a descriptor slot of the title's view heap (32 bytes) the
+        // title has just written.
+        let record = unsafe { std::slice::from_raw_parts(handle as *const u8, 32) };
+        if u.write(self.count, index, record, title_stamp(crate::frame::current())) {
+            self.title_past_written(u, index, 1, u64::from(index < u.fitted));
+        }
+    }
+
+    /// Whether [`HostHeap::title_records_past`] has anything to do here: the
+    /// title has slots past those kept.
+    pub(crate) fn title_past(&self) -> bool {
+        self.title_use.as_ref().is_some_and(|u| !u.seen.is_empty())
+    }
+
+    /// Of records the title copied into its heap as bytes, `bytes` (whole
+    /// records of `step` bytes, the first of title slot `first`), those at or
+    /// past the title slots kept: compared with what was last seen there
+    /// ([`TitleUse::seen`]); the new views among them are counted, in `frame`.
+    pub(crate) fn title_records_past(&self, first: u32, bytes: &[u8], step: usize, frame: u64) {
+        let Some(u) = &self.title_use else {
+            return;
+        };
+        if let Some((index, new, fitted)) = u.records_past(self.count, first, bytes, step, title_stamp(frame)) {
+            self.title_past_written(u, index, new, fitted);
+        }
+    }
+
+    /// `n` views were written at or past the title slots kept, the first at
+    /// title slot `index`; `fitted` of them below the slots kept without
+    /// `VICTORY_TITLE_VIEW_SLOTS`.
+    fn title_past_written(&self, u: &TitleUse, index: u32, n: u64, fitted: u64) {
+        use title_count::{PAST_WRITES, PAST_WRITES_FITTED};
+        u.add(PAST_WRITES, n);
+        u.add(PAST_WRITES_FITTED, fitted);
+        let total = u.totals[0].fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
+        if self.count < u.fitted && u.warn_due(0) {
+            tracing::warn!(
+                index,
+                "VICTORY_TITLE_VIEW_SLOTS={}: the title wrote a view in title slot {index}, at or past the {} slots the host view heap \
+                 keeps: a shader that picks it by an index it computes reads a dynamic slot or the null slot instead (a table that reaches \
+                 it is made afresh, and is right); {total} such views since the start (at most one of these lines each 5 s)",
+                self.count,
+                self.count
+            );
+        }
+    }
+
+    /// Title slot `index` holds a view the title copied there as bytes, found
+    /// in `frame` (`super::sync_heaps`): for [`TitleUse`].
+    pub(crate) fn title_view_written(&self, index: u32, frame: u64) {
+        if let Some(u) = &self.title_use {
+            u.highest(0, index);
+            TitleUse::stamp(&u.written, index, title_stamp(frame));
+        }
+    }
+
+    /// Title slot `index` lies in a table a draw reads, or had made afresh,
+    /// in `frame`: for [`TitleUse`].
+    pub(crate) fn title_tabled(&self, index: u32, frame: u64) {
+        if let Some(u) = &self.title_use {
+            TitleUse::stamp(&u.tabled, index, title_stamp(frame));
+        }
+    }
+
+    /// A draw binds a table of title slots `first` to `last`; `cbv`: one with
+    /// a constant buffer (made afresh whatever its slots).
+    /// `new_in_list`: whether the draw's list binds it for the first time
+    /// (asked only of a table without constant buffers that a smaller cap,
+    /// [`TITLE_CAPS`], would make afresh).
+    pub(crate) fn title_table(&self, first: u32, last: u32, cbv: bool, new_in_list: impl FnOnce() -> bool) {
+        if let Some(u) = &self.title_use {
+            u.table(self.count, first, last, cbv, new_in_list);
+        }
+    }
+
+    /// A draw's table of `n` title slots from `first` (`None`: one not all in
+    /// the heap) was made afresh in `n` dynamic slots, `lead` of them before
+    /// the first entry its shader names; `cbv`: it holds a constant buffer
+    /// (else it was made afresh because it reaches past the slots kept).
+    pub(crate) fn title_fresh(&self, first: Option<u32>, n: u32, cbv: bool, lead: u32) {
+        let Some(u) = &self.title_use else {
+            return;
+        };
+        let Some((last, total)) = u.fresh(self.count, first, n, cbv, lead) else {
+            return;
+        };
+        if self.count < u.fitted && u.warn_due(1) {
+            tracing::warn!(
+                last,
+                "VICTORY_TITLE_VIEW_SLOTS={}: a draw's table reaches title slot {last}, at or past the {} slots the host view heap keeps: \
+                 made afresh in {n} dynamic slots (drawn right; it costs slots); {total} such tables since the start (at most one of \
+                 these lines each 5 s)",
+                self.count,
+                self.count
+            );
+        }
+    }
+
+    /// The title view slots lines ([`TitleUse`]): with the other 5-second
+    /// lines.
+    pub(crate) fn title_slots_line(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use title_count::*;
+        let Some(u) = &self.title_use else {
+            return;
+        };
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(u.line_frame.swap(frame, Relaxed)).max(1) as f64;
+        let c: [u64; COUNT] = std::array::from_fn(|i| u.counts[i].swap(0, Relaxed));
+        let [written, referenced] = u.highest.each_ref().map(|h| h.load(Relaxed));
+        let shown = |plus: u32| if plus == 0 { "none".to_string() } else { (plus - 1).to_string() };
+        let untabled = untabled_views(&u.written, &u.tabled, written, self.count, title_stamp(frame));
+        let null = victory_shader::emit::view_heap_limit();
+        let switched = if self.count < u.fitted {
+            format!(
+                " (VICTORY_TITLE_VIEW_SLOTS: {} kept without it; of the views and tables past the cap since the last line {} and {} \
+                 lie below that)",
+                u.fitted, c[PAST_WRITES_FITTED], c[PAST_TABLES_FITTED]
+            )
+        } else {
+            String::new()
+        };
+        tracing::info!(
+            "title view slots: highest written {}, highest referenced {}, past the cap {} views written and {} tables made afresh \
+             since the last line ({} and {} since the start); the host view heap keeps {} of the title's {} slots, then {} dynamic \
+             slots to the null slot {null}{switched}; views in title slots at or past {} written and read through no table since \
+             ({UNTABLED_FRAMES} frames on): {}, of them at or past {} / {} / the cap: {} / {} / {}, the highest {}",
+            shown(written),
+            shown(referenced),
+            c[PAST_WRITES],
+            c[PAST_TABLES],
+            u.totals[0].load(Relaxed),
+            u.totals[1].load(Relaxed),
+            self.count,
+            u.title,
+            self.dynamic,
+            MIN_TITLE_VIEW_SLOTS,
+            untabled.counts[0],
+            TITLE_CAPS[1],
+            TITLE_CAPS[2],
+            untabled.counts[1],
+            untabled.counts[2],
+            untabled.counts[3],
+            shown(untabled.highest),
+        );
+        let per = |n: u64| n as f64 / frames;
+        tracing::info!(
+            "dynamic descriptor slots by what took them, per frame: {:.1} tables with constant buffers in {:.0} slots, {:.1} tables \
+             without, made afresh only because they reach past the cap, in {:.0} slots ({:.0} slots of both before the first entry \
+             their shader names); tables without constant buffers (each once a list) that a cap of {} / {} / {} would make afresh as \
+             well: {:.1} / {:.1} / {:.1} per frame in {:.0} / {:.0} / {:.0} slots",
+            per(c[FRESH_CBV]),
+            per(c[FRESH_CBV_SLOTS]),
+            per(c[FRESH_PAST]),
+            per(c[FRESH_PAST_SLOTS]),
+            per(c[FRESH_LEAD]),
+            TITLE_CAPS[0],
+            TITLE_CAPS[1],
+            TITLE_CAPS[2],
+            per(c[WOULD]),
+            per(c[WOULD + 1]),
+            per(c[WOULD + 2]),
+            per(c[WOULD_SLOTS]),
+            per(c[WOULD_SLOTS + 1]),
+            per(c[WOULD_SLOTS + 2]),
+        );
+        // What the shaders' own stamps say of the high title slots kept
+        // (`VICTORY_SLOT_STAMPS=1`): textures made from them, through a
+        // table or by an index the shader computed.
+        let low = MIN_TITLE_VIEW_SLOTS.min(self.count);
+        let stamped = crate::stamps::with(|ages| {
+            let (mut read, mut highest, mut alone, mut alone_highest) = (0u64, 0u32, 0u64, 0u32);
+            for index in low..self.count {
+                if !ages.ever(index) {
+                    continue;
+                }
+                read += 1;
+                highest = index + 1;
+                let tabled = (index - MIN_TITLE_VIEW_SLOTS) as usize;
+                if u.tabled.get(tabled).is_none_or(|t| t.load(Relaxed) == 0) {
+                    alone += 1;
+                    alone_highest = index + 1;
+                }
+            }
+            (read, highest, alone, alone_highest)
+        });
+        if let Some((read, highest, alone, alone_highest)) = stamped {
+            tracing::info!(
+                "title view slots by the slot stamps (VICTORY_SLOT_STAMPS=1): of title slots {low} to {}, shaders made textures from \
+                 {read} since the start, the highest {}; {alone} of them were never read through a table, the highest {} (a cap at or \
+                 below it shows such a shader a dynamic slot)",
+                self.count.saturating_sub(1),
+                shown(highest),
+                shown(alone_highest),
+            );
+        }
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -3544,6 +4099,7 @@ impl HostHeap {
     /// [`HostHeap::tabled_in`], with [`tabled_reread`] as `reread` says.
     fn tabled_in_as(&self, index: u32, read: bool, frame: u64, reread: bool) {
         use std::sync::atomic::Ordering::Relaxed;
+        self.title_tabled(index, frame);
         let Some(stamp) = self.tabled.get(index as usize) else {
             return;
         };
@@ -7579,5 +8135,190 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+#[cfg(test)]
+mod title_slots_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// The NVIDIA case: a title heap of 1,245,184 views, a host heap capped
+    /// at 1,000,000 (null slot 999,999), 2^18 dynamic slots asked for.
+    const TITLE: u32 = 1_245_184;
+    const NULL: u32 = 999_999;
+
+    #[test]
+    fn split_keeps_what_the_dynamic_slots_leave() {
+        assert_eq!(split_view_heap(TITLE, NULL, DYNAMIC, None), (737_855, DYNAMIC));
+        // A heap that holds both is not touched, switch or not.
+        assert_eq!(split_view_heap(4, NULL, DYNAMIC, None), (4, DYNAMIC));
+        assert_eq!(split_view_heap(4, NULL, DYNAMIC, Some(600_000)), (4, DYNAMIC));
+        assert_eq!(split_view_heap(NULL - DYNAMIC, NULL, DYNAMIC, Some(600_000)), (NULL - DYNAMIC, DYNAMIC));
+        // No null slot: as large as asked.
+        assert_eq!(split_view_heap(TITLE, 0, DYNAMIC, Some(600_000)), (TITLE, DYNAMIC));
+    }
+
+    #[test]
+    fn split_gives_the_title_slots_left_out_to_the_dynamic_ones() {
+        assert_eq!(split_view_heap(TITLE, NULL, DYNAMIC, Some(600_000)), (600_000, 399_999));
+        assert_eq!(split_view_heap(TITLE, NULL, DYNAMIC, Some(700_000)), (700_000, 299_999));
+        // No fewer than the least, no more than without the switch.
+        assert_eq!(split_view_heap(TITLE, NULL, DYNAMIC, Some(0)), (MIN_TITLE_VIEW_SLOTS, NULL - MIN_TITLE_VIEW_SLOTS));
+        assert_eq!(split_view_heap(TITLE, NULL, DYNAMIC, Some(599_999)), (600_000, 399_999));
+        assert_eq!(split_view_heap(TITLE, NULL, DYNAMIC, Some(800_000)), (737_855, DYNAMIC));
+        assert_eq!(split_view_heap(TITLE, NULL, DYNAMIC, Some(u32::MAX)), (737_855, DYNAMIC));
+        // Every capped split ends at the null slot.
+        for keep in [None, Some(0), Some(600_000), Some(650_001), Some(737_855), Some(900_000)] {
+            let (kept, extra) = split_view_heap(TITLE, NULL, DYNAMIC, keep);
+            assert_eq!(kept + extra, NULL, "{keep:?}");
+            assert!(extra >= DYNAMIC, "{keep:?}");
+        }
+        // A host so small that what the dynamic slots leave is below the
+        // least: the switch takes nothing more from the title.
+        assert_eq!(split_view_heap(TITLE, 500_000, DYNAMIC, Some(600_000)), (500_000 - DYNAMIC, DYNAMIC));
+    }
+
+    fn record(words: [u32; 8]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn view(i: u32, generation: u32) -> Vec<u8> {
+        record([super::super::VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn record_hashes() {
+        assert_eq!(record_hash(&[0; 32]), 0);
+        assert_ne!(record_hash(&view(1, 1)), record_hash(&view(1, 2)));
+        assert_ne!(record_hash(&view(1, 1)), record_hash(&view(2, 1)));
+        assert_ne!(record_hash(&view(1, 1)), 0);
+        assert!(record_is_view(&view(5, 1)));
+        assert!(!record_is_view(&[0; 32]));
+        assert!(!record_is_view(&record([1, 2, 3, 4, 5, 6, 7, 8])));
+    }
+
+    #[test]
+    fn small_heaps_are_not_looked_at() {
+        assert!(TitleUse::new(4096, 4096, 4096).is_none());
+        assert!(TitleUse::new(MIN_TITLE_VIEW_SLOTS, MIN_TITLE_VIEW_SLOTS, MIN_TITLE_VIEW_SLOTS).is_none());
+        let u = TitleUse::new(TITLE, 737_855, 737_855).unwrap();
+        assert_eq!(u.written.len(), (TITLE - MIN_TITLE_VIEW_SLOTS) as usize);
+        assert_eq!(u.seen.len(), (TITLE - 737_855) as usize);
+        // Not capped: nothing past the slots kept.
+        assert!(TitleUse::new(TITLE, TITLE, TITLE).unwrap().seen.is_empty());
+    }
+
+    /// A small heap past the least: slots 600,000 to 600,099, of which the
+    /// host keeps 600,050 (600,080 without the switch).
+    fn small() -> (TitleUse, u32) {
+        (TitleUse::new(600_100, 600_050, 600_080).unwrap(), 600_050)
+    }
+
+    #[test]
+    fn writes_past_the_cap_are_counted_once() {
+        let (u, kept) = small();
+        // Below the cap: highest and stamp, not past.
+        assert!(!u.write(kept, 600_010, &view(1, 1), 5));
+        assert_eq!(u.highest[0].load(Relaxed), 600_011);
+        assert_eq!(u.written[10].load(Relaxed), 5);
+        // Past it: once, however often it is written the same.
+        assert!(u.write(kept, 600_060, &view(2, 1), 6));
+        assert!(!u.write(kept, 600_060, &view(2, 1), 7));
+        assert!(u.write(kept, 600_060, &view(2, 2), 7));
+        assert_eq!(u.highest[0].load(Relaxed), 600_061);
+        // No view: seen, not counted.
+        assert!(!u.write(kept, 600_061, &record([1, 0, 0, 0, 0, 0, 0, 0]), 7));
+        assert_eq!(u.highest[0].load(Relaxed), 600_061);
+        // Past the title heap's end: nothing to note there.
+        assert!(!u.write(kept, 600_200, &[0; 32], 7));
+    }
+
+    #[test]
+    fn records_copied_past_the_cap_are_compared_with_what_was_seen() {
+        let (u, kept) = small();
+        // Slots 600,048 to 600,053: two below the cap, a view, nothing, two views.
+        let mut bytes = Vec::new();
+        for r in [view(1, 1), view(2, 1), view(3, 1), vec![0; 32], view(4, 1), view(5, 1)] {
+            bytes.extend(r);
+        }
+        assert_eq!(u.records_past(kept, 600_048, &bytes, 32, 9), Some((600_050, 3, 3)));
+        assert_eq!(u.highest[0].load(Relaxed), 600_054);
+        assert_eq!(u.written[(600_053 - MIN_TITLE_VIEW_SLOTS) as usize].load(Relaxed), 9);
+        // The same again: nothing new.
+        assert_eq!(u.records_past(kept, 600_048, &bytes, 32, 10), None);
+        // Past the slots kept without the switch.
+        let changed = [view(7, 1), view(8, 1)].concat();
+        assert_eq!(u.records_past(kept, 600_080, &changed, 32, 11), Some((600_080, 2, 0)));
+        // A write by a call is seen by the pass over copied records.
+        assert!(u.write(kept, 600_090, &view(9, 1), 12));
+        assert_eq!(u.records_past(kept, 600_090, &view(9, 1), 32, 12), None);
+        // A part record at the end is left out.
+        assert_eq!(u.records_past(kept, 600_095, &view(10, 1)[..31], 32, 12), None);
+        assert_eq!(u.records_past(kept, 600_095, &[], 0, 12), None);
+    }
+
+    #[test]
+    fn tables_are_weighed_against_the_smaller_caps() {
+        let u = TitleUse::new(TITLE, 737_855, 737_855).unwrap();
+        let kept = 737_855;
+        let would = |i: usize| {
+            (
+                u.counts[title_count::WOULD + i].load(Relaxed),
+                u.counts[title_count::WOULD_SLOTS + i].load(Relaxed),
+            )
+        };
+        // Below every cap weighed: only the highest.
+        u.table(kept, 100, 199, false, || true);
+        assert_eq!(would(0), (0, 0));
+        assert_eq!(u.highest[1].load(Relaxed), 200);
+        // 690,000 to 690,099: at or past 600,000 and 650,000, not 700,000.
+        u.table(kept, 690_000, 690_099, false, || true);
+        assert_eq!([would(0), would(1), would(2)], [(1, 100), (1, 100), (0, 0)]);
+        // Once a list, and never with constant buffers or past the cap.
+        u.table(kept, 690_000, 690_099, false, || false);
+        u.table(kept, 720_000, 720_009, true, || true);
+        u.table(kept, 737_000, 738_000, false, || true);
+        assert_eq!([would(0), would(1), would(2)], [(1, 100), (1, 100), (0, 0)]);
+        assert_eq!(u.highest[1].load(Relaxed), 738_001);
+    }
+
+    #[test]
+    fn fresh_tables_are_counted_by_what_took_them() {
+        use title_count::*;
+        let u = TitleUse::new(TITLE, 600_000, 737_855).unwrap();
+        let kept = 600_000;
+        let c = |i: usize| u.counts[i].load(Relaxed);
+        assert_eq!(u.fresh(kept, Some(10), 40, true, 3), None);
+        assert_eq!(u.fresh(kept, Some(599_990), 20, false, 0), Some((600_009, 1)));
+        assert_eq!(u.fresh(kept, Some(800_000), 300, false, 500), Some((800_299, 2)));
+        assert_eq!(u.fresh(kept, None, 8, true, 0), None);
+        assert_eq!([c(FRESH_CBV), c(FRESH_CBV_SLOTS), c(FRESH_PAST), c(FRESH_PAST_SLOTS)], [2, 48, 2, 320]);
+        // (The lead is at most the table.)
+        assert_eq!(c(FRESH_LEAD), 3 + 300);
+        assert_eq!([c(PAST_TABLES), c(PAST_TABLES_FITTED)], [2, 1]);
+        assert_eq!(u.highest[1].load(Relaxed), 800_300);
+    }
+
+    #[test]
+    fn views_no_table_read_are_found() {
+        let (u, kept) = small();
+        let at = |i: u32| (i - MIN_TITLE_VIEW_SLOTS) as usize;
+        // Written in frame 10 (stamp 11) and read through a table the same frame.
+        u.written[at(600_001)].store(11, Relaxed);
+        u.tabled[at(600_001)].store(11, Relaxed);
+        // Written in frame 10, read through a table before that only.
+        u.written[at(600_002)].store(11, Relaxed);
+        u.tabled[at(600_002)].store(5, Relaxed);
+        // Written in frame 10, never read; and past the cap.
+        u.written[at(600_070)].store(11, Relaxed);
+        // Written lately: not yet.
+        u.written[at(600_071)].store(30, Relaxed);
+        let found = untabled_views(&u.written, &u.tabled, 600_072, kept, 31);
+        assert_eq!(found, Untabled { counts: [2, 0, 0, 1], highest: 600_071 });
+        // Only up to the highest written.
+        let found = untabled_views(&u.written, &u.tabled, 600_003, kept, 31);
+        assert_eq!(found, Untabled { counts: [1, 0, 0, 0], highest: 600_003 });
+        assert_eq!(untabled_views(&u.written, &u.tabled, 0, kept, 31), Untabled::default());
     }
 }
