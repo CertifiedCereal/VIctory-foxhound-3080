@@ -1,5 +1,8 @@
 # foxhound
 
+> **This is VIctory-foxhound for a 10 GB RTX 3080** (branch `foxhound-local-2`): what it adds, how it measures and
+> the switch set it plays with are in [FORK.md](FORK.md). The rest of this README is foxhound's own.
+
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
