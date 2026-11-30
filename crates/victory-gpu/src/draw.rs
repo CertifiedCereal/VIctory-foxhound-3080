@@ -7386,7 +7386,7 @@ mod table_read_census {
     #[test]
     #[ignore]
     fn table_read_census() {
-        let dir = std::env::var("VICTORY_TRACE_DIR").unwrap_or_else(|_| r"D:\GTA VI\captures\containers".into());
+        let dir = std::env::var("VICTORY_TRACE_DIR").unwrap_or_else(|_| "captures/containers".into());
         let mut programs = [0u64; 3]; // seen, traced, failed
         let mut tables = [0u64; 2]; // known, computed
         let mut kinds: BTreeMap<&str, u64> = BTreeMap::new();

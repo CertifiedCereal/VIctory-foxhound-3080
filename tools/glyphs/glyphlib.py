@@ -246,9 +246,9 @@ def font(size: int, bold: bool = True):
     from PIL import ImageFont
 
     names = (
-        ["C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf", "D:/Chase/Tools/creative/fonts/IBMPlexMono-Bold.ttf"]
+        ["C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf"]
         if bold
-        else ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf", "D:/Chase/Tools/creative/fonts/IBMPlexMono-Regular.ttf"]
+        else ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"]
     )
     for n in names:
         try:

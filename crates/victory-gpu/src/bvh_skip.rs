@@ -383,7 +383,7 @@ mod tests {
     }
 
     /// `CopyForBVHUpdate` as the title ships it, read from the title's
-    /// `XboxBvhBuilder.dll` (`VICTORY_GAME_DIR`, else `D:\GTA VI\GTA VI`):
+    /// `XboxBvhBuilder.dll` (in the folder `VICTORY_GAME_DIR` names):
     /// one source root view, one destination root view, root constants,
     /// groups of 32 threads; its container hashes to [`COPY_FOR_UPDATE`].
     /// Ignored unless asked for (`cargo test -- --ignored`): it needs the
@@ -392,7 +392,7 @@ mod tests {
     #[ignore]
     fn the_titles_copy_program_has_the_shape() {
         use victory_shader::{Container, FourCC};
-        let dir = std::env::var("VICTORY_GAME_DIR").unwrap_or_else(|_| r"D:\GTA VI\GTA VI".to_owned());
+        let dir = std::env::var("VICTORY_GAME_DIR").expect("VICTORY_GAME_DIR: the title's folder");
         let dll = std::fs::read(std::path::Path::new(&dir).join("XboxBvhBuilder.dll")).expect("the title's XboxBvhBuilder.dll");
         // The container's place and length, as the builder passes them to
         // pipeline creation (its file offset 0xb4fe0, 0x126c bytes).
