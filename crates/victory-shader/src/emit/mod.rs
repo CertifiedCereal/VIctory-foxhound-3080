@@ -128,7 +128,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use link::{link_mesh, mesh_fits};
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STAMPS,
@@ -379,24 +379,45 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// On a host that is not AMD RDNA (NVIDIA): which of [`rdna`]'s simpler forms
-/// are written anyway. `VICTORY_HOST_FLOAT`: a set of [`rdna`]'s bits (decimal
-/// or `0x` hex); none when it is unset. Their only difference from the
-/// spelled-out forms is the sign of a zero result ([`rdna::FRACT`] aside: a
-/// host's Frc may give 1.0 for a tiny negative, so `5` or `7` is the set to
-/// try, `15` only to measure). D3D lets min and max of two zeros give either
-/// (functional spec 3.1.3.2), and the console orders -0 below +0, so a title
-/// that divides by such a zero or tests its sign bit sees the other one.
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the
+/// card (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the
+/// legacy product then asks its factors whether one is 0 even where they are
+/// bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of those
+/// bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (as before).
 ///
-/// Part of the translation: the shader cache keys on it ([`host_settings`],
-/// and `victory-gpu`'s list of switches).
+/// Measured on an RTX 4070 SUPER (city1, the night drive, replayed turn by
+/// turn with the CPU's writes as recorded, `--no-merge`; the replay is 2 GB
+/// over the card's budget, as the game runs near it). In two of four replays
+/// the title's pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms with all four
+/// bits: `CS_GatherRaymarchedLocalLightsClassified30` (`1ac5f63486c4698b`)
+/// 5.0 -> 1.2 and 3.3 -> 0.9 ms (MAX_MIN and MED3 alone: 4.6 -> 0.8), the
+/// tiled lighting `TL_PS_NoDir` (`48e74d16cbfa45e3`) 4.1 -> 0.2 and 2.6 ->
+/// 0.2 ms (LEGACY with ZERO_SIGN, its own code alone); in the other two the
+/// old forms ran fast too (30.8 -> 31.5 and 32.1 -> 30.7 ms, no pipeline off
+/// by more than its noise): the cost of the old forms depends on where the
+/// system put memory, as a spilling program's would. The outputs of both
+/// differ between translations no more than between two runs of one with a
+/// full wait after every command (`--wait-all`); without it the faster
+/// lighting read unfinished inputs in two of five replays (a band without
+/// light), the capture lacking the frame's 80 enhanced barriers. (An
+/// earlier ZERO_SIGN that turned a -0 product to +0 also turned an underflow
+/// of two numbers to +0; one replay of the lighting had 18 texels of 2,300.)
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn host_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_HOST_FLOAT").ok();
-        parse_set(value.as_deref(), 0, rdna::ALL)
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
     })
 }
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
 
 /// How the console's legacy products (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
 /// `v_mad_legacy_f32`: 0 times anything is +0) are written
@@ -533,6 +554,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
