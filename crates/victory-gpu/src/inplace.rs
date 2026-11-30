@@ -326,6 +326,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// `VICTORY_SECTION_MB` sections come and go by the thousand, and the
 /// census counts only those still there.
 pub fn title_memory_section_gone(section: usize) {
+    // (`VICTORY_ALIAS_TARGETS` only: the section's heaps go with their last
+    // texture.)
+    crate::alias_rt::section_gone(section);
     let whole = {
         let mut v = views_mut();
         v.sections.remove(&section);
@@ -352,6 +355,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
     }
+    // (`VICTORY_ALIAS_TARGETS` only: an aliased target there keeps the pages
+    // it was made on; counted if these are others.)
+    crate::alias_rt::view_mapped(at, len, section, offset);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -425,6 +431,46 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
         return Vec::new();
     }
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+}
+
+/// (`VICTORY_ALIAS_TARGETS`, `crate::alias_rt`) If every 64 KiB page of
+/// `[start, start + len)` is a view of one section and at least one of them
+/// is shown at another address too: the section's handle, its bytes, and
+/// the section's page number under each 64 KiB of the range, in address
+/// order. After trustno1-coder/VIctory-NVIDIA 6ba7fa820.
+pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>)> {
+    if len == 0 {
+        return None;
+    }
+    let v = views();
+    if v.pages_twice == 0 {
+        return None;
+    }
+    let page_start = start & !(K64 - 1);
+    let page_end = start.checked_add(len)?.next_multiple_of(K64);
+    let mut pages = Vec::with_capacity((page_end - page_start) / K64);
+    let mut section_id: Option<usize> = None;
+    let mut any_twice = false;
+    for at in (page_start..page_end).step_by(K64) {
+        let (&base, &(_, section, offset)) =
+            v.views.range(..=at).next_back().filter(|(base, view)| at < *base + view.0)?;
+        match section_id {
+            None => section_id = Some(section),
+            Some(prev) if prev != section => return None,
+            Some(_) => {}
+        }
+        let page_offset = offset + (at - base) as u64;
+        if !any_twice && v.pages.get(&(section, page_offset)).is_some_and(|shown| shown.len() >= 2) {
+            any_twice = true;
+        }
+        pages.push(u32::try_from(page_offset / K64 as u64).ok()?);
+    }
+    if !any_twice {
+        return None;
+    }
+    let section = section_id?;
+    let bytes = v.sections.get(&section).map(|s| s.0)?;
+    Some((section, bytes, pages))
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
@@ -1411,6 +1457,37 @@ pub(crate) mod tests {
         assert_eq!(views().sections.get(&two), Some(&(2 << 20, true)));
         title_memory_section_gone(two);
         assert_eq!(views().sections.get(&two), None);
+    }
+
+    /// (`VICTORY_ALIAS_TARGETS`) Memory all mapped from one section with a
+    /// page shown at another address too gives its section and its pages in
+    /// address order; memory shown once, not all mapped, or of two sections
+    /// gives nothing.
+    #[test]
+    fn a_target_on_pages_shown_twice_gets_its_section_and_pages() {
+        // Not multiples of 4: no real handle (see above).
+        let [section, other] = [0x7e57_0011usize, 0x7e57_0015];
+        title_memory_section(section, 64 * K64 as u64, true);
+        title_memory_section(other, 8 * K64 as u64, true);
+        let [a, b, c] = [0x7_6000_0000usize, 0x7_6100_0000, 0x7_6200_0000];
+        // A: pages 10-13; B: 12-15 (12 and 13 shown twice); C: 30-31 alone.
+        title_memory_view(a, 4 * K64, section, 10 * K64 as u64);
+        title_memory_view(b, 4 * K64, section, 12 * K64 as u64);
+        title_memory_view(c, 2 * K64, section, 30 * K64 as u64);
+        let bytes = 64 * K64 as u64;
+        assert_eq!(aliased_section_pages(a + 100, 4 * K64 - 100), Some((section, bytes, vec![10, 11, 12, 13])));
+        assert_eq!(aliased_section_pages(b, 3 * K64), Some((section, bytes, vec![12, 13, 14])));
+        assert_eq!(aliased_section_pages(c, 2 * K64), None, "shown once");
+        assert_eq!(aliased_section_pages(b + 2 * K64, 2 * K64), None, "pages 14 and 15 are shown once");
+        assert_eq!(aliased_section_pages(a, 5 * K64), None, "not all mapped");
+        title_memory_view(a + 4 * K64, K64, other, 0);
+        assert_eq!(aliased_section_pages(a, 5 * K64), None, "two sections");
+        assert_eq!(aliased_section_pages(a, 0), None);
+        views_gone(a, 5 * K64);
+        views_gone(b, 4 * K64);
+        views_gone(c, 2 * K64);
+        title_memory_section_gone(section);
+        title_memory_section_gone(other);
     }
 
     /// What the runtime forgets when memory is mapped anew.
