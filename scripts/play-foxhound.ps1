@@ -30,6 +30,9 @@ param(
     [switch]$FrameGen,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
+    # The game's window once it appears (scripts\window.ps1): maximized (title bar and its figures visible),
+    # borderless (the size of its monitor), or window (as the title makes it).
+    [ValidateSet('maximized', 'borderless', 'window')][string]$Window = 'maximized',
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
     [hashtable]$More = @{}
@@ -135,6 +138,10 @@ try {
     $run = "`"$victory`" run `"$Exe`" --console $console --execute"
     $game = Start-Process -FilePath $env:ComSpec -ArgumentList "/d /s /c `"$run >>`"$log`" 2>&1`"" -NoNewWindow -PassThru
     $null = $game.Handle   # (keeps the exit code once it has ended)
+    if ($Window -ne 'window') {
+        Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', "`"$PSScriptRoot\window.ps1`"", '-Mode', $Window) | Out-Null
+    }
     # Opened after the game's own handle, sharing everything, so it can never keep the game from its log.
     $reader = $null
     try {
