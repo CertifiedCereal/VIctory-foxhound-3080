@@ -57,6 +57,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// The caption's card part (name, dedicated memory, driver), read once
+    /// ([`caption::card`]); `None` without an adapter or with the switch off.
+    card: Option<String>,
     /// 1-descriptor shader-visible fallback heaps bound when a command list
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -1183,6 +1186,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let card = caption::card(caption::on(), adapter.as_ref());
         tracing::info!("host D3D12 device ready");
         // The memory line's thread (`VICTORY_MEMORY_LINE_S`), which waits
         // its first period before it asks for the host.
@@ -1202,6 +1206,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            card,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
         })
@@ -4539,6 +4544,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod caption;
 mod card_steps;
 pub(crate) mod indirects;
 mod panel;
@@ -10906,6 +10912,8 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
             #[cfg(feature = "diagnostics")]
+            caption::slow_sets_line();
+            #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::info!(
@@ -10934,32 +10942,44 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
+        // `VICTORY_CAPTION_STATS` (on unless 0; src/host/caption.rs, from Whiplash-NVIDIA / VIctory-ALFRED,
+        // GPL-3.0): the process's figures beside the frame rate, sampled on the caption's thread.
+        let figures = caption::Figures { fps, ms, preparing: cpu, waits: gpu, draws };
+        let text = caption::posted(caption::on(), caption, figures, || meter_text(fps, ms, draws));
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
         // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
+        static PENDING: caption::Mailbox<(usize, caption::Posted)> = caption::Mailbox::new();
         static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
+        PENDING.post((hwnd.0 as usize, text));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
                 .name("victory-caption".into())
                 .spawn(|| {
+                    let mut sampler = caption::Sampler::new();
                     loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let next = if caption::on() { Some(PENDING.wait()) } else { PENDING.take() };
                         match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
+                            Some((hwnd, posted)) => {
+                                let text = caption::finish(posted, || sampler.sample());
+                                caption::time_set(|| {
+                                    // SAFETY: a window handle and a NUL-terminated text.
+                                    unsafe {
+                                        let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                                    }
+                                });
+                            }
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
                     }
                 });
         });
     }
+}
+
+/// The caption's text after the window's own with `VICTORY_CAPTION_STATS=0` (the base's own line).
+fn meter_text(fps: f64, ms: f64, draws: f64) -> String {
+    format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
 }
 
 impl Host {
