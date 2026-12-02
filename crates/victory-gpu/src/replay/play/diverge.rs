@@ -857,7 +857,8 @@ impl Player {
                                 .zip(b)
                                 .enumerate()
                                 .filter(|(_, (a, b))| a != b)
-                                .take(40)
+                                // (`VICTORY_REPLAY_WATCH_MAX=<n>`: more than the first 40)
+                                .take(std::env::var("VICTORY_REPLAY_WATCH_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40))
                                 .map(|(w, (a, b))| format!("+{:#x}: {a:x} -> {b:x}", w * 4))
                                 .collect();
                             if !changed.is_empty() {

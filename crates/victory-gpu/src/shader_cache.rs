@@ -96,6 +96,12 @@ fn build() -> [u8; 32] {
             "VICTORY_FLOAT_SHORTCUTS",
             "VICTORY_LEGACY_MUL",
             "VICTORY_HOST_FLOAT",
+            // The water light programs' rewrites (`emit::water_light_writers`,
+            // `emit::water_tile_append`): without them here a run with one
+            // set to 0 was served the translations cached with it on.
+            "VICTORY_WATER_ALL_WRITE",
+            "VICTORY_WATER_TILE_APPEND",
+            "VICTORY_WATER_LOCAL_PLAIN",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

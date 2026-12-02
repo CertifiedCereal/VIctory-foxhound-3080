@@ -2102,9 +2102,23 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        return capped_dynamic(null);
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA): [`DYNAMIC`], or
+/// `VICTORY_DYNAMIC_SLOTS` (at least [`DYNAMIC`], at most half the heap). Upstream foxhound v0.8.2
+/// makes 393,216 the default (the title keeps 606,783); here it stays opt-in until measured: on
+/// this title build the title wrote views up to slot 1,245,182 (run fp-c-sl0). [`DYNAMIC`] ran out in play on the RTX 4070 SUPER
+/// ("no free dynamic descriptor slots", sessions of 2026-11-30, minutes before missing and
+/// black ground patches were seen); VIctory-NVIDIA d7c2d8a7 (trustno1-coder) measured up to
+/// 1,900 draws dropped in five seconds with 262,144 and none with 393,216 on a recorded walk,
+/// no title slot past 475,711 asked for.
+fn capped_dynamic(null: u32) -> u32 {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
+    (asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
 }
 
 /// The fewest title slots `VICTORY_TITLE_VIEW_SLOTS` lets a capped host view
@@ -2831,8 +2845,11 @@ impl HostHeap {
             }
             DYNAMIC_LOW[0].fetch_min(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::warn!(n, times, dynamic = self.dynamic, "no free dynamic descriptor slots: a table is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
